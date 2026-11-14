@@ -1,0 +1,7 @@
+{"no":1,"isci":1,"baslama_ms":53,"bitis_ms":83,"bekleme_ms":43,"durum":"TAMAM"}
+{"no":2,"isci":1,"baslama_ms":0,"bitis_ms":50,"bekleme_ms":0,"durum":"TAMAM"}
+{"no":3,"isci":2,"baslama_ms":0,"bitis_ms":20,"bekleme_ms":0,"durum":"TAMAM"}
+{"no":4,"isci":2,"baslama_ms":23,"bitis_ms":43,"bekleme_ms":18,"durum":"TAMAM"}
+{"no":5,"isci":2,"baslama_ms":46,"bitis_ms":56,"bekleme_ms":41,"durum":"RED","kod":"SLOT_DOLU"}
+{"no":6,"isci":2,"baslama_ms":59,"bitis_ms":69,"bekleme_ms":29,"durum":"TAMAM"}
+{"ozet":{"toplam_sure_ms":83,"toplam_bekleme_ms":131,"en_uzun_bekleme_ms":43,"baglam_degisimi":4,"tamam":5,"red":1}}

@@ -1,0 +1,153 @@
+{
+ "politika": "FCFS",
+ "isci_sayisi": 6,
+ "kuantum_ms": 20,
+ "baglam_ms": 2,
+ "yaslanma_ms": 50,
+ "roller": {
+  "OGRENCI": {
+   "oncelik": 1,
+   "kota": 2
+  },
+  "ARASTIRMACI": {
+   "oncelik": 2,
+   "kota": 4
+  },
+  "TEKNISYEN": {
+   "oncelik": 3,
+   "kota": 6
+  }
+ },
+ "kaynaklar": [
+  {
+   "id": "LAB-1",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-2",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-3",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-4",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-5",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-6",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-7",
+   "slot_sayisi": 2
+  },
+  {
+   "id": "LAB-8",
+   "slot_sayisi": 2
+  }
+ ],
+ "kullanicilar": [
+  {
+   "id": "a1",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a2",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a3",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a4",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a5",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a6",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a7",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a8",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "o1",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o2",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o3",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o4",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o5",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o6",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o7",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o8",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o9",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o10",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o11",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o12",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o13",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o14",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o15",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o16",
+   "rol": "OGRENCI"
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{"varis_ms":0,"islem_ms":25,"tur":"rezervasyon","kullanici":"u1","kaynak":"R-1","slot":1}
+{"varis_ms":0,"islem_ms":12,"tur":"rezervasyon","kullanici":"u2","kaynak":"R-1","slot":1}
+{"varis_ms":12,"islem_ms":4,"tur":"iptal","kullanici":"u2","kaynak":"R-1","slot":1}
+{"varis_ms":12,"islem_ms":4,"tur":"rezervasyon","kullanici":"u2","kaynak":"R-1","slot":1}
+{"varis_ms":30,"islem_ms":10,"tur":"rezervasyon","kullanici":"u1","kaynak":"R-1","slot":1}
+{"varis_ms":30,"islem_ms":10,"tur":"iptal","kullanici":"u2","kaynak":"R-1","slot":1}

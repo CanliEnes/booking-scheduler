@@ -1,0 +1,277 @@
+{
+ "politika": "RR",
+ "isci_sayisi": 4,
+ "kuantum_ms": 20,
+ "baglam_ms": 5,
+ "yaslanma_ms": 50,
+ "roller": {
+  "OGRENCI": {
+   "oncelik": 1,
+   "kota": 2
+  },
+  "ARASTIRMACI": {
+   "oncelik": 2,
+   "kota": 4
+  },
+  "TEKNISYEN": {
+   "oncelik": 3,
+   "kota": 6
+  }
+ },
+ "kaynaklar": [
+  {
+   "id": "ODA-1",
+   "slot_sayisi": 16
+  },
+  {
+   "id": "ODA-2",
+   "slot_sayisi": 16
+  },
+  {
+   "id": "LAB-1",
+   "slot_sayisi": 12
+  },
+  {
+   "id": "LAB-2",
+   "slot_sayisi": 12
+  },
+  {
+   "id": "GPU-1",
+   "slot_sayisi": 8
+  }
+ ],
+ "kullanicilar": [
+  {
+   "id": "o1",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o2",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o3",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o4",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o5",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o6",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o7",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o8",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o9",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o10",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o11",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o12",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o13",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o14",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o15",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o16",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o17",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o18",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o19",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o20",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o21",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o22",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o23",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o24",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o25",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o26",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o27",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o28",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o29",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o30",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o31",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o32",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o33",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o34",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o35",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o36",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o37",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o38",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o39",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "o40",
+   "rol": "OGRENCI"
+  },
+  {
+   "id": "a1",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a2",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a3",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a4",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a5",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a6",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a7",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a8",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a9",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a10",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a11",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "a12",
+   "rol": "ARASTIRMACI"
+  },
+  {
+   "id": "t1",
+   "rol": "TEKNISYEN"
+  },
+  {
+   "id": "t2",
+   "rol": "TEKNISYEN"
+  },
+  {
+   "id": "t3",
+   "rol": "TEKNISYEN"
+  },
+  {
+   "id": "t4",
+   "rol": "TEKNISYEN"
+  },
+  {
+   "id": "t5",
+   "rol": "TEKNISYEN"
+  },
+  {
+   "id": "t6",
+   "rol": "TEKNISYEN"
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{"no":1,"isci":1,"baslama_ms":0,"bitis_ms":120,"bekleme_ms":0,"durum":"TAMAM"}
+{"no":2,"isci":1,"baslama_ms":125,"bitis_ms":135,"bekleme_ms":125,"durum":"TAMAM"}
+{"no":3,"isci":1,"baslama_ms":140,"bitis_ms":150,"bekleme_ms":20,"durum":"TAMAM"}
+{"no":4,"isci":1,"baslama_ms":170,"bitis_ms":180,"bekleme_ms":120,"durum":"RED","kod":"BULUNAMADI"}
+{"no":5,"isci":1,"baslama_ms":155,"bitis_ms":165,"bekleme_ms":55,"durum":"TAMAM"}
+{"ozet":{"toplam_sure_ms":180,"toplam_bekleme_ms":320,"en_uzun_bekleme_ms":125,"baglam_degisimi":4,"tamam":4,"red":1}}

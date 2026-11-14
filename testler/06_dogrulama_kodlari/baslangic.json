@@ -1,0 +1,6 @@
+{"politika": "FCFS", "isci_sayisi": 1, "kuantum_ms": 20, "baglam_ms": 2, "yaslanma_ms": 50,
+ "roller": {"OGRENCI": {"oncelik": 1, "kota": 2}, "ARASTIRMACI": {"oncelik": 2, "kota": 4}, "TEKNISYEN": {"oncelik": 3, "kota": 6}},
+ "kaynaklar": [{"id": "ODA-1", "slot_sayisi": 2}, {"id": "LAB-1", "slot_sayisi": 1},
+               {"id": "GPU-1", "slot_sayisi": 3}, {"id": "DEPO-1", "slot_sayisi": 3}],
+ "kullanicilar": [{"id": "o1", "rol": "OGRENCI"}, {"id": "o2", "rol": "OGRENCI"},
+                  {"id": "a1", "rol": "ARASTIRMACI"}, {"id": "t1", "rol": "TEKNISYEN"}]}

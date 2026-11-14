@@ -1,0 +1,4 @@
+{"politika": "ONCELIK", "isci_sayisi": 1, "kuantum_ms": 20, "baglam_ms": 5, "yaslanma_ms": 50,
+ "roller": {"OGRENCI": {"oncelik": 1, "kota": 2}, "ARASTIRMACI": {"oncelik": 2, "kota": 4}, "TEKNISYEN": {"oncelik": 3, "kota": 6}},
+ "kaynaklar": [{"id": "R-1", "slot_sayisi": 5}],
+ "kullanicilar": [{"id": "s1", "rol": "OGRENCI"}, {"id": "t1", "rol": "TEKNISYEN"}, {"id": "a1", "rol": "ARASTIRMACI"}]}
