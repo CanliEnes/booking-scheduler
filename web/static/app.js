@@ -8,17 +8,11 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
-const POLITIKA_ACIKLAMA = {
-  FCFS: "Varışı en erken olan talep seçilir. Başlayan talep bitene kadar aynı işçide çalışır.",
-  SJF: "İşlem süresi en kısa olan talep seçilir. Kesintisiz çalışır.",
-  ONCELIK: "Etkin önceliği en yüksek olan seçilir; bekledikçe öncelik yaşlanmayla artar. Kesintisiz.",
-  RR: "Kuyruğun başındaki talep en fazla kuantum kadar çalışır, bitmezse kuyruğun sonuna döner.",
-};
 const PARAMETRELER = [
-  { ad: "isci_sayisi", etiket: "İşçi sayısı", alt: 1, adim: 1 },
-  { ad: "kuantum_ms", etiket: "Kuantum", birim: "ms", alt: 1, adim: 5, yalniz: "RR" },
-  { ad: "baglam_ms", etiket: "Bağlam değişimi", birim: "ms", alt: 0, adim: 1 },
-  { ad: "yaslanma_ms", etiket: "Yaşlanma", birim: "ms", alt: 1, adim: 10, yalniz: "ONCELIK" },
+  { ad: "isci_sayisi", etiket: "İşçi sayısı", adim: 1 },
+  { ad: "kuantum_ms", etiket: "Kuantum", birim: "ms", adim: 5 },
+  { ad: "baglam_ms", etiket: "Bağlam değişimi", birim: "ms", adim: 1 },
+  { ad: "yaslanma_ms", etiket: "Yaşlanma", birim: "ms", adim: 10 },
 ];
 
 const durum = {
@@ -144,15 +138,14 @@ function cizParametreler() {
   const p = durum.param;
   if (!p) return;
   document.querySelectorAll("#politika button").forEach((b) => b.setAttribute("aria-checked", b.dataset.p === p.politika));
-  $("#politikaAciklama").textContent = POLITIKA_ACIKLAMA[p.politika];
   const kap = $("#adimlar");
   if (!kap.children.length) {
     kap.innerHTML = PARAMETRELER.map((t) => `
       <div class="adim" data-ad="${t.ad}">
-        <div class="adim-ad">${t.etiket}${t.birim ? ` <span class="ince">(${t.birim})</span>` : ""}<small></small></div>
+        <div class="adim-ad">${t.etiket}${t.birim ? ` <span class="ince">(${t.birim})</span>` : ""}</div>
         <div class="sayac">
           <button data-yon="-1" aria-label="${t.etiket} azalt">−</button>
-          <input type="number" min="${t.alt}" step="${t.adim}" aria-label="${t.etiket}">
+          <input type="number" step="${t.adim}" aria-label="${t.etiket}">
           <button data-yon="1" aria-label="${t.etiket} artır">+</button>
         </div>
       </div>`).join("");
@@ -160,12 +153,12 @@ function cizParametreler() {
       const tanim = PARAMETRELER.find((t) => t.ad === satir.dataset.ad);
       const input = satir.querySelector("input");
       satir.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
-        durum.param[tanim.ad] = Math.max(tanim.alt, durum.param[tanim.ad] + Number(b.dataset.yon) * tanim.adim);
+        durum.param[tanim.ad] = durum.param[tanim.ad] + Number(b.dataset.yon) * tanim.adim;
         parametreDegisti();
       }));
       input.addEventListener("change", () => {
         const deger = Math.round(Number(input.value));
-        durum.param[tanim.ad] = Number.isFinite(deger) ? Math.max(tanim.alt, deger) : durum.param[tanim.ad];
+        durum.param[tanim.ad] = Number.isFinite(deger) ? deger : durum.param[tanim.ad];
         parametreDegisti();
       });
     });
@@ -173,9 +166,6 @@ function cizParametreler() {
   kap.querySelectorAll(".adim").forEach((satir) => {
     const tanim = PARAMETRELER.find((t) => t.ad === satir.dataset.ad);
     satir.querySelector("input").value = p[tanim.ad];
-    const pasif = tanim.yalniz && tanim.yalniz !== p.politika;
-    satir.classList.toggle("pasif", !!pasif);
-    satir.querySelector("small").textContent = pasif ? `yalnızca ${tanim.yalniz === "RR" ? "RR" : "ÖNCELİK"} politikasında` : "";
     satir.classList.toggle("degisti", durum.dosyaParam && p[tanim.ad] !== durum.dosyaParam[tanim.ad]);
   });
   const farkli = durum.dosyaParam && Object.keys(durum.dosyaParam).some((k) => durum.dosyaParam[k] !== p[k]);
@@ -184,22 +174,10 @@ function cizParametreler() {
 
 // ------------------------------------------------------------------ çizim
 function cizHepsi() {
-  cizUstBilgi();
   cizOzet();
   cizGantt();
   cizZaman();
   cizTablo();
-}
-
-function cizUstBilgi() {
-  const s = durum.sonuc;
-  if (!s) return;
-  const a = s.ayarlar;
-  $("#ustBilgi").innerHTML = [
-    `<span class="cip"><b>${s.talepler.length}</b> talep</span>`,
-    `<span class="cip"><b>${a.kaynaklar.length}</b> kaynak · <b>${a.kaynaklar.reduce((t, k) => t + k.slot_sayisi, 0)}</b> slot</span>`,
-    `<span class="cip"><b>${a.kullanicilar.length}</b> kullanıcı</span>`,
-  ].join("");
 }
 
 function olcuHtml(o) {
@@ -334,7 +312,6 @@ function cizZaman() {
 
   const i = anIndeksi(t);
   const an = i >= 0 ? s.anlar[i] : { t: 0, kuyruk: [], isciler: [], sahipler: {}, sonuclanan: [], oncelikler: null };
-  const onceki = i > 0 ? s.anlar[i - 1].sahipler : {};
   const talepler = s.talepler;
 
   // hazır kuyruk
@@ -361,10 +338,9 @@ function cizZaman() {
     for (let sl = 1; sl <= k.slot_sayisi; sl++) {
       const anahtar = `${k.id}#${sl}`;
       const sahip = an.sahipler[anahtar];
-      const yeni = an.t === t && sahip !== onceki[anahtar];
       hucreler.push(sahip
-        ? `<span class="slot dolu${yeni ? " yeni" : ""}" style="background:${renk(sahip)}" title="${anahtar}: ${sahip}"><sup>${sl}</sup>${kacis(sahip)}</span>`
-        : `<span class="slot${yeni ? " yeni" : ""}" title="${anahtar}: boş">${sl}</span>`);
+        ? `<span class="slot dolu" style="background:${renk(sahip)}" title="${k.id} slot ${sl}: ${sahip}"><sup>${sl}</sup>${kacis(sahip)}</span>`
+        : `<span class="slot" title="${k.id} slot ${sl}: boş">${sl}</span>`);
     }
     return `<div class="kaynak-satir"><b>${kacis(k.id)}</b><div class="slot-dizi">${hucreler.join("")}</div></div>`;
   }).join("");
@@ -395,7 +371,6 @@ const SUTUNLAR = [
   ["bitis_ms", "Bitiş", "sayi"], ["bekleme_ms", "Bekleme", "sayi"], ["isci", "İşçi", "sayi"], ["sonuc", "Sonuç"],
 ];
 
-const TUR_KISA = { rezervasyon: "rez.", paket: "paket", iptal: "iptal" };
 function rozet(r) {
   return r.durum === "TAMAM" ? `<span class="rozet tamam">TAMAM</span>` : `<span class="rozet red">${r.kod}</span>`;
 }
@@ -416,7 +391,7 @@ function cizTablo() {
   const bas = SUTUNLAR.map(([a, e, c]) =>
     `<th class="siralanir ${c === "sayi" ? "sayi" : ""}" data-alan="${a}">${e}${alan === a ? `<span class="ok">${yon > 0 ? "▲" : "▼"}</span>` : ""}</th>`).join("");
   const govde = satirlar.map((r) => `<tr data-no="${r.no}" class="${durum.secili === r.no ? "secili" : ""}">
-      <td class="sayi">${r.no}</td><td class="tur">${TUR_KISA[r.tur] || r.tur}</td><td>${kacis(r.kullanici ?? "")}</td>
+      <td class="sayi">${r.no}</td><td class="tur">${r.tur}</td><td>${kacis(r.kullanici ?? "")}</td>
       <td class="sabit">${kacis(r.istek)}</td><td class="sayi">${r.varis_ms}</td><td class="sayi">${r.islem_ms}</td>
       <td class="sayi">${r.baslama_ms}</td><td class="sayi">${r.bitis_ms}</td><td class="sayi">${r.bekleme_ms}</td>
       <td class="sayi">${r.isci}</td><td>${rozet(r)}</td></tr>`).join("");
@@ -463,19 +438,21 @@ function cizKarsilastirma() {
   const a = k.ayarlar;
   $("#karNot").textContent = `${a.isci_sayisi} işçi · kuantum ${a.kuantum_ms} ms · bağlam ${a.baglam_ms} ms · yaşlanma ${a.yaslanma_ms} ms`;
   const olculer = [
-    ["toplam_sure_ms", "Toplam süre (ms)", -1], ["toplam_bekleme_ms", "Toplam bekleme (ms)", -1],
-    ["en_uzun_bekleme_ms", "En uzun bekleme (ms)", -1], ["baglam_degisimi", "Bağlam değişimi", -1],
-    ["tamam", "Kabul (TAMAM)", 1], ["red", "Red", -1],
+    ["toplam_sure_ms", "Toplam süre (ms)"], ["toplam_bekleme_ms", "Toplam bekleme (ms)"],
+    ["en_uzun_bekleme_ms", "En uzun bekleme (ms)"], ["baglam_degisimi", "Bağlam değişimi"],
+    ["tamam", "Kabul (TAMAM)"], ["red", "Red"],
   ];
   const bas = `<tr><th>Ölçü</th>${k.politikalar.map((p) => `<th class="p ${p === aktif ? "aktif-p" : ""}">${p === "ONCELIK" ? "ÖNCELİK" : p}</th>`).join("")}</tr>`;
-  const govde = olculer.map(([alan, etiket, iyi]) => {
+  const govde = olculer.map(([alan, etiket]) => {
     const degerler = k.politikalar.map((p) => k.ozetler[p][alan]);
-    const enIyi = iyi > 0 ? Math.max(...degerler) : Math.min(...degerler);
-    const enBuyuk = Math.max(1, ...degerler);
-    const hepsiAyni = degerler.every((d) => d === degerler[0]);
-    return `<tr><td>${etiket}</td>${k.politikalar.map((p, i) => `
-      <td class="deger ${!hepsiAyni && degerler[i] === enIyi ? "en-iyi" : ""} ${p === aktif ? "aktif-p" : ""}">
-        ${degerler[i]}<span class="cubuk"><i style="width:${(degerler[i] / enBuyuk) * 100}%"></i></span></td>`).join("")}</tr>`;
+    const en = Math.min(...degerler);
+    const fark = Math.max(...degerler) - en;
+    return `<tr><td>${etiket}</td>${k.politikalar.map((p, i) => {
+      // Yoğunluk tonu: satırdaki en küçük değer en açık (%6), en büyük en koyu (%38); yorum içermez.
+      const yuzde = fark === 0 ? 6 : 6 + ((degerler[i] - en) / fark) * 32;
+      return `
+      <td class="deger ${p === aktif ? "aktif-p" : ""}" style="background:color-mix(in srgb, var(--vurgu) ${yuzde.toFixed(1)}%, transparent)">${degerler[i]}</td>`;
+    }).join("")}</tr>`;
   }).join("");
   $("#karOlcu").innerHTML = `<table><thead>${bas}</thead><tbody>${govde}</tbody></table>`;
 

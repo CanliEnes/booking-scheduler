@@ -82,15 +82,13 @@ class Talep:
 
     def ozet(self) -> str:
         if self.tur == "paket":
-            return " + ".join(f"{k}#{s}" for k, s in self.kalemler)
-        return f"{self.kaynak}#{self.slot}"
+            return " + ".join(f"{k} slot {s}" for k, s in self.kalemler)
+        return f"{self.kaynak} slot {self.slot}"
 
 
 # --- okuma ----------------------------------------------------------------
 
 def ayarlar_olustur(veri: dict) -> Ayarlar:
-    if not isinstance(veri, dict):
-        raise ValueError("başlangıç dosyası bir JSON nesnesi ({...}) olmalı")
     roller = {ad: Rol(int(r["oncelik"]), int(r["kota"])) for ad, r in veri.get("roller", {}).items()}
     kaynaklar = {k["id"]: int(k["slot_sayisi"]) for k in veri.get("kaynaklar", [])}
     kullanicilar = {u["id"]: u.get("rol") for u in veri.get("kullanicilar", [])}
@@ -107,8 +105,6 @@ def ayarlar_olustur(veri: dict) -> Ayarlar:
 
 
 def talep_olustur(no: int, veri: dict) -> Talep:
-    if not isinstance(veri, dict):
-        raise ValueError(f"talep {no}: her satır bir JSON nesnesi olmalı")
     kalemler = tuple((k.get("kaynak"), k.get("slot")) for k in veri.get("kalemler", []) or [])
     return Talep(
         no=no,
@@ -123,14 +119,7 @@ def talep_olustur(no: int, veri: dict) -> Talep:
 
 
 def ayarlar_metinden(metin: str) -> Ayarlar:
-    try:
-        veri = json.loads(metin)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"başlangıç dosyası geçersiz JSON ({e.msg}, satır {e.lineno})") from None
-    try:
-        return ayarlar_olustur(veri)
-    except KeyError as e:
-        raise ValueError(f"başlangıç dosyasında eksik alan {e}") from None
+    return ayarlar_olustur(json.loads(metin))
 
 
 def talepler_metinden(metin: str) -> list:
@@ -139,15 +128,7 @@ def talepler_metinden(metin: str) -> list:
     for satir in metin.splitlines():
         satir = satir.strip()
         if satir:
-            no = len(talepler) + 1
-            try:
-                veri = json.loads(satir)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"talep {no}: geçersiz JSON ({e.msg})") from None
-            try:
-                talepler.append(talep_olustur(no, veri))
-            except KeyError as e:
-                raise ValueError(f"talep {no}: eksik alan {e}") from None
+            talepler.append(talep_olustur(len(talepler) + 1, json.loads(satir)))
     return talepler
 
 

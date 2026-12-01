@@ -1,0 +1,2033 @@
+
+# ==================== calistir.py ====================
+
+"""Komut satırı girişi (otomatik testler bu yolla çalışır).
+
+  python calistir.py baslangic.json talepler.jsonl            > sonuclar.jsonl
+  python calistir.py baslangic.json talepler.jsonl --canli    > gunluk.jsonl
+"""
+import json
+import sys
+
+from sunucu.canli import canli_calistir
+from sunucu.model import ayarlar_metinden, dosya_oku, talepler_metinden
+from sunucu.simulasyon import simule_et
+
+
+def jsonla(veri) -> str:
+    return json.dumps(veri, ensure_ascii=False, separators=(",", ":"))
+
+
+def main(argv) -> int:
+    if len(argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    ayarlar = ayarlar_metinden(dosya_oku(argv[0]))
+    talepler = talepler_metinden(dosya_oku(argv[1]))
+    secenekler = argv[2:]
+
+    if "--canli" in secenekler:
+        def yaz(satir):
+            sys.stdout.write(jsonla(satir) + "\n")
+            sys.stdout.flush()
+        canli_calistir(ayarlar, talepler, yaz=yaz)
+        return 0
+
+    sonuc = simule_et(ayarlar, talepler)
+    cikti = [jsonla(s) for s in sonuc["sonuclar"]]
+    cikti.append(jsonla({"ozet": sonuc["ozet"]}))
+    sys.stdout.write("\n".join(cikti) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError) as e:
+        print(f"Hata: {e}", file=sys.stderr)
+        sys.exit(2)
+
+# ==================== sunucu/__init__.py ====================
+
+"""Kayıt Haftası Rezervasyon Sunucusu: işlem zamanlama, eşzamanlılık ve kilitler.
+
+Kural numaraları (K1–K9) docs/KURALLAR.md dosyasındadır.
+"""
+
+# ==================== sunucu/model.py ====================
+
+"""Alan modeli: başlangıç dosyası (Ayarlar) ve talep dosyası (Talep) okuma.
+
+Politika, parametreler, roller, kaynaklar ve kullanıcılar YALNIZCA başlangıç
+dosyasından okunur; kodda sabit değer tutulmaz (docs/KURALLAR.md).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+
+POLITIKALAR = ("FCFS", "SJF", "ONCELIK", "RR")
+
+
+@dataclass(frozen=True)
+class Rol:
+    oncelik: int
+    kota: int
+
+
+@dataclass(frozen=True)
+class Ayarlar:
+    politika: str
+    isci_sayisi: int
+    kuantum_ms: int
+    baglam_ms: int
+    yaslanma_ms: int
+    roller: dict          # rol adı -> Rol
+    kaynaklar: dict       # kaynak id -> slot_sayisi
+    kullanicilar: dict    # kullanıcı id -> rol adı
+    ham: dict = field(default_factory=dict, compare=False, repr=False)
+
+    # --- yardımcılar -------------------------------------------------------
+    def rol_onceligi(self, kullanici: str) -> int:
+        """K3: kullanıcısı tanımlı olmayan talebin rol önceliği 0'dır."""
+        rol = self.roller.get(self.kullanicilar.get(kullanici))
+        return rol.oncelik if rol else 0
+
+    def kota(self, kullanici: str) -> int:
+        rol = self.roller.get(self.kullanicilar.get(kullanici))
+        return rol.kota if rol else 0
+
+    def slot_gecerli(self, kaynak: str, slot) -> bool:
+        """Kaynak var mı ve slot 1..slot_sayisi aralığında mı (K8 BULUNAMADI)."""
+        sayi = self.kaynaklar.get(kaynak)
+        return (sayi is not None and isinstance(slot, int)
+                and not isinstance(slot, bool) and 1 <= slot <= sayi)
+
+    def degistir(self, **parametreler) -> "Ayarlar":
+        """Arayüzden gelen parametrelerle yeni bir Ayarlar döndürür (dosya değişmez)."""
+        izinli = {"politika", "isci_sayisi", "kuantum_ms", "baglam_ms", "yaslanma_ms"}
+        temiz = {k: v for k, v in parametreler.items() if k in izinli and v is not None}
+        yeni = replace(self, **temiz)
+        yeni.dogrula()
+        return yeni
+
+    def dogrula(self) -> None:
+        """K1'deki parametre sınırları."""
+        if self.politika not in POLITIKALAR:
+            raise ValueError(f"politika {POLITIKALAR} değerlerinden biri olmalı: {self.politika!r}")
+        for ad, alt in (("isci_sayisi", 1), ("kuantum_ms", 1), ("yaslanma_ms", 1), ("baglam_ms", 0)):
+            deger = getattr(self, ad)
+            if not isinstance(deger, int) or isinstance(deger, bool) or deger < alt:
+                raise ValueError(f"{ad} {alt} veya daha büyük bir tam sayı olmalı: {deger!r}")
+
+
+@dataclass(frozen=True)
+class Talep:
+    no: int               # talep dosyasındaki satır sırası, 1'den başlar (K1)
+    varis_ms: int
+    islem_ms: int
+    tur: str              # rezervasyon | paket | iptal
+    kullanici: str
+    kaynak: str | None = None
+    slot: int | None = None
+    kalemler: tuple = ()  # paket: ((kaynak, slot), ...)
+
+    def slotlar(self) -> list:
+        """Talebin ilgilendiği (kaynak, slot) çiftleri."""
+        if self.tur == "paket":
+            return list(self.kalemler)
+        return [(self.kaynak, self.slot)]
+
+    def ozet(self) -> str:
+        if self.tur == "paket":
+            return " + ".join(f"{k} slot {s}" for k, s in self.kalemler)
+        return f"{self.kaynak} slot {self.slot}"
+
+
+# --- okuma ----------------------------------------------------------------
+
+def ayarlar_olustur(veri: dict) -> Ayarlar:
+    roller = {ad: Rol(int(r["oncelik"]), int(r["kota"])) for ad, r in veri.get("roller", {}).items()}
+    kaynaklar = {k["id"]: int(k["slot_sayisi"]) for k in veri.get("kaynaklar", [])}
+    kullanicilar = {u["id"]: u.get("rol") for u in veri.get("kullanicilar", [])}
+    ayarlar = Ayarlar(
+        politika=veri["politika"],
+        isci_sayisi=veri["isci_sayisi"],
+        kuantum_ms=veri["kuantum_ms"],
+        baglam_ms=veri["baglam_ms"],
+        yaslanma_ms=veri["yaslanma_ms"],
+        roller=roller, kaynaklar=kaynaklar, kullanicilar=kullanicilar, ham=veri,
+    )
+    ayarlar.dogrula()
+    return ayarlar
+
+
+def talep_olustur(no: int, veri: dict) -> Talep:
+    kalemler = tuple((k.get("kaynak"), k.get("slot")) for k in veri.get("kalemler", []) or [])
+    return Talep(
+        no=no,
+        varis_ms=int(veri["varis_ms"]),
+        islem_ms=int(veri["islem_ms"]),
+        tur=veri["tur"],
+        kullanici=veri.get("kullanici"),
+        kaynak=veri.get("kaynak"),
+        slot=veri.get("slot"),
+        kalemler=kalemler,
+    )
+
+
+def ayarlar_metinden(metin: str) -> Ayarlar:
+    return ayarlar_olustur(json.loads(metin))
+
+
+def talepler_metinden(metin: str) -> list:
+    """JSON Lines: boş olmayan her satır bir taleptir; numara satır sırasıdır."""
+    talepler = []
+    for satir in metin.splitlines():
+        satir = satir.strip()
+        if satir:
+            talepler.append(talep_olustur(len(talepler) + 1, json.loads(satir)))
+    return talepler
+
+
+def dosya_oku(yol: str) -> str:
+    with open(yol, encoding="utf-8-sig") as f:
+        return f.read()
+
+# ==================== sunucu/kurallar.py ====================
+
+"""Rezervasyon kuralları (K7) ve doğrulama sırası (K8).
+
+Defter, slot sahiplerini ve kullanıcıların elindeki slot sayısını tutar.
+Simülasyon ve canlı mod AYNI defteri kullanır; böylece iki modda da
+kurallar tek bir yerden gelir.
+
+İş parçacığı notu (K9): sözlüklerin tüm anahtarları kurulumda bir kez
+oluşturulur; sonradan yalnızca var olan anahtarın değeri değişir. Canlı
+modda bir talep, dokunduğu kullanıcının ve slotların kilitlerini tuttuğu
+için aynı anahtara iki iş parçacığı aynı anda yazmaz.
+"""
+from __future__ import annotations
+
+from .model import Ayarlar, Talep
+
+TAMAM = "TAMAM"
+RED = "RED"
+
+
+class Defter:
+    def __init__(self, ayarlar: Ayarlar):
+        self.ayarlar = ayarlar
+        # (kaynak, slot) -> sahibi olan kullanıcı ya da None
+        self.sahip = {(k, s): None for k, sayi in ayarlar.kaynaklar.items()
+                      for s in range(1, sayi + 1)}
+        # kullanıcı -> elindeki slot sayısı
+        self.elde = {u: 0 for u in ayarlar.kullanicilar}
+
+    # --- K8: doğrulama -------------------------------------------------------
+    def denetle(self, t: Talep) -> str | None:
+        """İlk başarısız adımın kodunu, her şey uygunsa None döndürür."""
+        a = self.ayarlar
+        if t.tur == "rezervasyon":
+            if t.kullanici not in a.kullanicilar or not a.slot_gecerli(t.kaynak, t.slot):
+                return "BULUNAMADI"
+            if self.sahip[(t.kaynak, t.slot)] is not None:
+                return "SLOT_DOLU"
+            if self.elde[t.kullanici] + 1 > a.kota(t.kullanici):
+                return "KOTA_DOLU"
+            return None
+
+        if t.tur == "paket":
+            kalemler = list(t.kalemler)
+            if len(kalemler) not in (2, 3) or len(set(kalemler)) != len(kalemler):
+                return "GECERSIZ_PAKET"
+            if t.kullanici not in a.kullanicilar or not all(a.slot_gecerli(k, s) for k, s in kalemler):
+                return "BULUNAMADI"
+            if any(self.sahip[ks] is not None for ks in kalemler):
+                return "SLOT_DOLU"
+            if self.elde[t.kullanici] + len(kalemler) > a.kota(t.kullanici):
+                return "KOTA_DOLU"
+            return None
+
+        if t.tur == "iptal":
+            if t.kullanici not in a.kullanicilar or not a.slot_gecerli(t.kaynak, t.slot):
+                return "BULUNAMADI"
+            if self.sahip[(t.kaynak, t.slot)] != t.kullanici:
+                return "SAHIP_DEGIL"
+            return None
+
+        # K1: tanımsız tür denetlenmez; yine de programın çökmemesi için reddedilir.
+        return "BULUNAMADI"
+
+    # --- K7: uygulama --------------------------------------------------------
+    def uygula(self, t: Talep) -> tuple:
+        """Talebin etkisini uygular; (durum, kod) döndürür. kod TAMAM'da None'dır."""
+        kod = self.denetle(t)
+        if kod is not None:
+            return RED, kod
+        if t.tur == "iptal":
+            self.sahip[(t.kaynak, t.slot)] = None
+            self.elde[t.kullanici] -= 1          # iptal edilen slot kotadan düşer
+        else:
+            for ks in t.slotlar():               # paket: ya hepsi ya hiçbiri (denetim geçti)
+                self.sahip[ks] = t.kullanici
+            self.elde[t.kullanici] += len(t.slotlar())
+        return TAMAM, None
+
+    # --- canlı mod için kilit anahtarları -----------------------------------
+    def kilit_anahtarlari(self, t: Talep) -> list:
+        """Talebin okuyup yazabileceği verilerin kilit anahtarları, SABİT bir sırada.
+
+        Kullanıcı anahtarları ('K', id), slot anahtarları ('S', kaynak, slot).
+        Tüm iş parçacıkları kilitleri bu global sırayla aldığı için döngüsel
+        bekleme oluşamaz; yani kilitlenme (deadlock) olmaz.
+        Var olmayan kullanıcı/slot için kilit gerekmez: sonucu değişmeyen
+        başlangıç verisine göre BULUNAMADI'dır.
+        """
+        anahtarlar = set()
+        if t.kullanici in self.elde:
+            anahtarlar.add(("K", t.kullanici))
+        for k, s in t.slotlar():
+            if (k, s) in self.sahip:
+                anahtarlar.add(("S", k, s))
+        return sorted(anahtarlar)
+
+    def sahipler(self) -> dict:
+        """Dolu slotlar: {"KAYNAK#slot": kullanıcı}."""
+        return {f"{k}#{s}": u for (k, s), u in self.sahip.items() if u is not None}
+
+# ==================== sunucu/simulasyon.py ====================
+
+"""Simülasyon modu: sanal zamanla çalışan olay döngüsü (K2–K6).
+
+Zaman milisaniyedir ve gerçek saatten bağımsızdır. Döngü bir olay anından
+bir sonrakine atlar. Olay anları: bir parçanın bittiği anlar ve taleplerin
+varış zamanları. Aynı girdi her zaman aynı çıktıyı verir.
+"""
+from __future__ import annotations
+
+import heapq
+from collections import deque
+from dataclasses import dataclass
+
+from .kurallar import Defter, TAMAM
+from .model import Ayarlar, Talep
+
+
+@dataclass
+class Isci:
+    no: int
+    talep: int | None = None   # şu an üzerinde çalıştığı talep (bağlam değişimi dahil)
+    parca_ms: int = 0          # o parçada yapılacak iş miktarı
+    bitis: int | None = None   # parçanın bittiği an (bir olay anı)
+    son: int | None = None     # en son çalıştırdığı talep (K4)
+
+
+def secim_anahtari(ayarlar: Ayarlar, talep: Talep, t: int):
+    """K3: kuyruktan seçim sırası. Anahtarı EN KÜÇÜK olan talep seçilir.
+
+    RR için kuyruk sırası kullanıldığından bu fonksiyon çağrılmaz.
+    """
+    p = ayarlar.politika
+    if p == "FCFS":
+        return (talep.varis_ms, talep.no)
+    if p == "SJF":
+        return (talep.islem_ms, talep.varis_ms, talep.no)
+    if p == "ONCELIK":
+        return (-etkin_oncelik(ayarlar, talep, t), talep.varis_ms, talep.no)
+    raise ValueError(p)
+
+
+def etkin_oncelik(ayarlar: Ayarlar, talep: Talep, t: int) -> int:
+    """etkin öncelik = rol önceliği + ⌊(t − varış) / yaslanma_ms⌋ (K3)."""
+    return ayarlar.rol_onceligi(talep.kullanici) + (t - talep.varis_ms) // ayarlar.yaslanma_ms
+
+
+class HazirKuyruk:
+    """Hazır kuyruk (K2). Seçim K3'e göre; büyük dosyalarda da hızlı olsun diye:
+
+    * RR: kuyruk sırası (FIFO) -> deque.
+    * FCFS / SJF: anahtar zamanla değişmez -> tek bir yığın (heap), O(log n).
+    * ONCELIK: etkin öncelik zamanla artar, ama AYNI rol önceliğindeki
+      talepler arasında en erken gelen her zaman en yüksek etkin önceliğe
+      sahiptir (eşitlikte de varış/numara sırası onu seçer). Bu yüzden her
+      rol önceliği için (varis, no) yığını tutulur; seçimde yalnızca
+      grupların başları karşılaştırılır. Sonuç, tüm kuyruğu taramakla aynıdır.
+    """
+
+    def __init__(self, ayarlar: Ayarlar, talepler: dict):
+        self.ayarlar, self.talepler, self.politika = ayarlar, talepler, ayarlar.politika
+        self.fifo: deque = deque()
+        self.yiginlar: dict = {}
+        self.sayi = 0
+
+    def __len__(self) -> int:
+        return self.sayi
+
+    def ekle(self, no: int) -> None:
+        self.sayi += 1
+        t = self.talepler[no]
+        if self.politika == "RR":
+            self.fifo.append(no)
+        elif self.politika == "FCFS":
+            heapq.heappush(self.yiginlar.setdefault(0, []), (t.varis_ms, no))
+        elif self.politika == "SJF":
+            heapq.heappush(self.yiginlar.setdefault(0, []), (t.islem_ms, t.varis_ms, no))
+        else:
+            grup = self.ayarlar.rol_onceligi(t.kullanici)
+            heapq.heappush(self.yiginlar.setdefault(grup, []), (t.varis_ms, no))
+
+    def al(self, t: int) -> int:
+        """Politikaya göre sıradaki talebi kuyruktan çıkarır."""
+        self.sayi -= 1
+        if self.politika == "RR":
+            return self.fifo.popleft()
+        if self.politika != "ONCELIK":
+            return heapq.heappop(self.yiginlar[0])[-1]
+        en_iyi = None
+        for grup, yigin in self.yiginlar.items():
+            if yigin:
+                varis, no = yigin[0]
+                anahtar = secim_anahtari(self.ayarlar, self.talepler[no], t)
+                if en_iyi is None or anahtar < en_iyi[0]:
+                    en_iyi = (anahtar, grup)
+        return heapq.heappop(self.yiginlar[en_iyi[1]])[1]
+
+    def sirali(self, t: int) -> list:
+        """Kuyruğun t anındaki seçilme sırası (yalnızca arayüzde gösterim için)."""
+        if self.politika == "RR":
+            return list(self.fifo)
+        elemanlar = [x[-1] for yigin in self.yiginlar.values() for x in yigin]
+        return sorted(elemanlar, key=lambda no: secim_anahtari(self.ayarlar, self.talepler[no], t))
+
+
+def simule_et(ayarlar: Ayarlar, talep_listesi: list, iz: bool = False) -> dict:
+    """Talepleri seçilen politikayla işler.
+
+    Dönüş: {"sonuclar": [...], "ozet": {...}} ve iz=True ise arayüz için
+    {"parcalar": [...], "anlar": [...]} (zaman çizelgesi ve zamanda gezinme).
+    """
+    talepler = {t.no: t for t in talep_listesi}
+    n = len(talep_listesi)
+    defter = Defter(ayarlar)
+    rr = ayarlar.politika == "RR"
+
+    varis_sirasi = sorted(talep_listesi, key=lambda t: (t.varis_ms, t.no))
+    vi = 0                                       # sıradaki varış indeksi
+    kalan = {t.no: t.islem_ms for t in talep_listesi}
+    baslama: dict = {}
+    sonuclar: dict = {}
+    isciler = [Isci(no=i + 1) for i in range(ayarlar.isci_sayisi)]
+    kuyruk = HazirKuyruk(ayarlar, talepler)      # hazır kuyruk (talep numaraları)
+    baglam_sayisi = 0
+
+    parcalar: list = []                          # iz: her parça ve bağlam değişimi
+    son_parca: dict = {}                         # talep no -> son çalışma parçasının indeksi
+    anlar: list = []                             # iz: her olay anındaki durum
+
+    while len(sonuclar) < n:
+        # Sonraki olay anı: en erken parça bitişi veya varış.
+        adaylar = [w.bitis for w in isciler if w.talep is not None]
+        if vi < n:
+            adaylar.append(varis_sirasi[vi].varis_ms)
+        t = min(adaylar)
+
+        # 1) Bu anda biten parçalar. Biten talepler numara sırasıyla sonuçlanır (K5).
+        bitenler, ayrilanlar = [], []
+        for w in isciler:
+            if w.talep is not None and w.bitis == t:
+                kalan[w.talep] -= w.parca_ms
+                if kalan[w.talep] == 0:
+                    bitenler.append((w.talep, w.no))
+                else:
+                    ayrilanlar.append(w.talep)    # RR: kuyruğa dönmek üzere ayrılır
+                w.talep, w.bitis = None, None
+        for no, isci_no in sorted(bitenler):
+            talep = talepler[no]
+            durum, kod = defter.uygula(talep)
+            satir = {"no": no, "isci": isci_no, "baslama_ms": baslama[no], "bitis_ms": t,
+                     "bekleme_ms": t - talep.varis_ms - talep.islem_ms, "durum": durum}
+            if kod:
+                satir["kod"] = kod
+            sonuclar[no] = satir
+            if iz:
+                parcalar[son_parca[no]]["durum"] = durum
+                parcalar[son_parca[no]]["son"] = True
+
+        # 2) Bu anda gelen talepler, numara sırasıyla kuyruğa.
+        while vi < n and varis_sirasi[vi].varis_ms == t:
+            kuyruk.ekle(varis_sirasi[vi].no)
+            vi += 1
+
+        # 3) Birinci adımda ayrılanlar, numara sırasıyla kuyruğun sonuna.
+        for no in sorted(ayrilanlar):
+            kuyruk.ekle(no)
+
+        # 4) Boştaki işçiler, küçük numaradan başlayarak politikaya göre talep alır.
+        for w in isciler:
+            if w.talep is not None or not kuyruk:
+                continue
+            no = kuyruk.al(t)
+
+            # K4: farklı bir talebe geçerken bağlam değişimi (ilk talepte yok).
+            baglam = w.son is not None and w.son != no
+            bas = t + (ayarlar.baglam_ms if baglam else 0)
+            if baglam:
+                baglam_sayisi += 1
+                if iz and ayarlar.baglam_ms > 0:
+                    parcalar.append({"isci": w.no, "no": no, "tur": "baglam", "bas": t, "bit": bas})
+
+            is_miktari = min(ayarlar.kuantum_ms, kalan[no]) if rr else kalan[no]
+            w.talep, w.parca_ms, w.bitis, w.son = no, is_miktari, bas + is_miktari, no
+            baslama.setdefault(no, bas)
+            if iz:
+                son_parca[no] = len(parcalar)
+                parcalar.append({"isci": w.no, "no": no, "tur": "calisma", "bas": bas,
+                                 "bit": bas + is_miktari,
+                                 "kuantum": kalan[no] > is_miktari})
+
+        if iz:
+            sirali = kuyruk.sirali(t)
+            anlar.append({
+                "t": t,
+                "kuyruk": sirali,
+                "oncelikler": ({no: etkin_oncelik(ayarlar, talepler[no], t) for no in sirali}
+                               if ayarlar.politika == "ONCELIK" else None),
+                "isciler": [w.talep for w in isciler],
+                "sahipler": defter.sahipler(),
+                "sonuclanan": [no for no, _ in sorted(bitenler)],
+            })
+
+    satirlar = [sonuclar[no] for no in sorted(sonuclar)]
+    beklemeler = [s["bekleme_ms"] for s in satirlar]
+    ozet = {
+        "toplam_sure_ms": max((s["bitis_ms"] for s in satirlar), default=0),
+        "toplam_bekleme_ms": sum(beklemeler),
+        "en_uzun_bekleme_ms": max(beklemeler, default=0),
+        "baglam_degisimi": baglam_sayisi,
+        "tamam": sum(1 for s in satirlar if s["durum"] == TAMAM),
+        "red": sum(1 for s in satirlar if s["durum"] != TAMAM),
+    }
+    cikti = {"sonuclar": satirlar, "ozet": ozet}
+    if iz:
+        cikti["parcalar"] = parcalar
+        cikti["anlar"] = anlar
+    return cikti
+
+# ==================== sunucu/canli.py ====================
+
+"""Canlı mod: gerçek iş parçacıkları ve ince taneli kilitler (K9).
+
+Kilit tasarımı
+--------------
+* Her kullanıcının ve her slotun KENDİ kilidi vardır; tüm veriyi koruyan
+  tek bir genel kilit yoktur. Farklı kullanıcılara ve farklı slotlara
+  yönelik iki talep birbirini beklemez (K9.3).
+* Bir talep, etkisini uygulamadan önce dokunacağı kullanıcı ve slot
+  kilitlerini Defter.kilit_anahtarlari() ile belirlenen GLOBAL SIRADA alır.
+  Herkes aynı sırayla kilitlediği için döngüsel bekleme olamaz; bu da
+  kilitlenmeyi (deadlock) imkânsız kılar (K9.4).
+* islem_ms kadarlık gerçek bekleme (time.sleep) hiçbir kilit tutulmadan
+  yapılır (K9.2).
+* Sıra numarası (sira) talebin kilitleri TUTULURKEN verilir. Aynı veriye
+  dokunan iki talep kilitler yüzünden zaten art arda uygulandığından,
+  günlükteki sıraları da gerçek uygulama sıralarıyla aynıdır. Bu yüzden
+  günlük sira sırasıyla tek iş parçacığında yeniden işlendiğinde aynı
+  sonuçlar çıkar (K9.5).
+* Kilit sırası: kuyruk_kilidi ve sira_kilidi her zaman EN İÇTE ve kısa
+  süreli tutulur; içlerinde başka kilit istenmez.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+from .kurallar import Defter, TAMAM
+from .model import Ayarlar
+
+
+def canli_calistir(ayarlar: Ayarlar, talep_listesi: list, yaz=None, ilerleme=None) -> list:
+    """Talepleri isci_sayisi kadar iş parçacığıyla işler; günlük satırlarını döndürür.
+
+    yaz(satir_dict): her uygulanan talep için (sira sırasıyla) çağrılır.
+    ilerleme(islenen_sayi): arayüzün sayaç güncellemesi için.
+    """
+    defter = Defter(ayarlar)
+    kullanici_kilitleri = {u: threading.Lock() for u in defter.elde}
+    slot_kilitleri = {ks: threading.Lock() for ks in defter.sahip}
+
+    def kilit(anahtar):
+        if anahtar[0] == "K":
+            return kullanici_kilitleri[anahtar[1]]
+        return slot_kilitleri[(anahtar[1], anahtar[2])]
+
+    kuyruk = list(talep_listesi)           # talep numarası sırasıyla ortak kuyruk (K9.1)
+    kuyruk_kilidi = threading.Lock()
+    siradaki = [0]
+    sira_kilidi = threading.Lock()
+    sira = [0]
+    gunluk: list = []
+
+    def isci(isci_no: int):
+        while True:
+            with kuyruk_kilidi:                     # kuyruktan bir sonraki talebi al
+                if siradaki[0] >= len(kuyruk):
+                    return
+                talep = kuyruk[siradaki[0]]
+                siradaki[0] += 1
+
+            time.sleep(talep.islem_ms / 1000)       # gerçek işlem süresi: KİLİT YOK
+
+            kilitler = [kilit(a) for a in defter.kilit_anahtarlari(talep)]
+            for k in kilitler:                      # global sırayla kilitle
+                k.acquire()
+            try:
+                durum, kod = defter.uygula(talep)   # K7 + K8
+                with sira_kilidi:
+                    sira[0] += 1
+                    satir = {"sira": sira[0], "no": talep.no, "isci": isci_no, "durum": durum}
+                    if kod:
+                        satir["kod"] = kod
+                    gunluk.append(satir)
+                    if yaz:
+                        yaz(satir)
+                    if ilerleme:
+                        ilerleme(sira[0])
+            finally:
+                for k in reversed(kilitler):
+                    k.release()
+
+    is_parcaciklari = [threading.Thread(target=isci, args=(i + 1,), daemon=True)
+                       for i in range(ayarlar.isci_sayisi)]
+    for th in is_parcaciklari:
+        th.start()
+    for th in is_parcaciklari:
+        th.join()
+    return gunluk
+
+
+def gunluk_denetle(ayarlar: Ayarlar, talep_listesi: list, gunluk: list) -> dict:
+    """K9.5: günlüğü sira sırasıyla tek iş parçacığında yeniden işler ve karşılaştırır."""
+    hatalar = []
+    talepler = {t.no: t for t in talep_listesi}
+
+    siralar = [s.get("sira") for s in gunluk]
+    if sorted(siralar) != list(range(1, len(gunluk) + 1)):
+        hatalar.append("sira alanı 1'den başlayıp boşluksuz artmıyor")
+    numaralar = [s.get("no") for s in gunluk]
+    eksik = sorted(set(talepler) - set(numaralar))
+    fazla = sorted({no for no in numaralar if numaralar.count(no) > 1} | (set(numaralar) - set(talepler)))
+    if eksik:
+        hatalar.append(f"günlükte olmayan talepler: {eksik[:10]}")
+    if fazla:
+        hatalar.append(f"birden fazla geçen ya da tanımsız talepler: {fazla[:10]}")
+
+    defter = Defter(ayarlar)
+    uyusmayan = 0
+    for satir in sorted(gunluk, key=lambda s: s.get("sira", 0)):
+        talep = talepler.get(satir.get("no"))
+        if talep is None:
+            continue
+        durum, kod = defter.uygula(talep)
+        if durum != satir.get("durum") or kod != satir.get("kod"):
+            uyusmayan += 1
+            if uyusmayan <= 10:
+                hatalar.append(f"sira {satir.get('sira')} (talep {talep.no}): günlükte "
+                               f"{satir.get('durum')}/{satir.get('kod')}, yeniden işlemede {durum}/{kod}")
+    return {
+        "tutarli": not hatalar,
+        "hatalar": hatalar,
+        "uyusmayan": uyusmayan,
+        "satir": len(gunluk),
+        "tamam": sum(1 for s in gunluk if s.get("durum") == TAMAM),
+        "red": sum(1 for s in gunluk if s.get("durum") != TAMAM),
+    }
+
+
+def gunluk_metinden(metin: str) -> list:
+    return [json.loads(s) for s in metin.splitlines() if s.strip()]
+
+# ==================== web/sunucu_web.py ====================
+
+"""Web arayüzünün sunucu tarafı (yalnızca Python standart kütüphanesi).
+
+Tüm zamanlama ve rezervasyon kuralları sunucu/ paketindedir. Tarayıcıdaki
+kod yalnızca dosya içeriğini ve parametreleri gönderir, dönen sonucu çizer.
+
+  python web/sunucu_web.py [--port 8765]   ->  http://localhost:8765
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+KOK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, KOK)
+
+from sunucu.canli import canli_calistir, gunluk_denetle  # noqa: E402
+from sunucu.model import POLITIKALAR, ayarlar_metinden, dosya_oku, talepler_metinden  # noqa: E402
+from sunucu.simulasyon import simule_et  # noqa: E402
+
+STATIK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+ICERIK_TURLERI = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+# --- yardımcılar -------------------------------------------------------------
+
+def girdileri_oku(govde: dict):
+    """İstek gövdesinden Ayarlar (+ ekrandaki parametreler) ve talepleri kurar."""
+    ayarlar = ayarlar_metinden(govde["baslangic"])
+    ayarlar = ayarlar.degistir(**(govde.get("parametreler") or {}))
+    talepler = talepler_metinden(govde["talepler"])
+    return ayarlar, talepler
+
+
+def ayarlar_ozeti(ayarlar) -> dict:
+    return {
+        "politika": ayarlar.politika, "isci_sayisi": ayarlar.isci_sayisi,
+        "kuantum_ms": ayarlar.kuantum_ms, "baglam_ms": ayarlar.baglam_ms,
+        "yaslanma_ms": ayarlar.yaslanma_ms,
+        "kaynaklar": [{"id": k, "slot_sayisi": n} for k, n in ayarlar.kaynaklar.items()],
+        "kullanicilar": [{"id": u, "rol": r} for u, r in ayarlar.kullanicilar.items()],
+    }
+
+
+def talep_ozetleri(talepler) -> list:
+    return [{"no": t.no, "varis_ms": t.varis_ms, "islem_ms": t.islem_ms, "tur": t.tur,
+             "kullanici": t.kullanici, "istek": t.ozet()} for t in talepler]
+
+
+def ornek_senaryolar() -> list:
+    """testler/ altındaki senaryo klasörleri (arayüzdeki hazır seçimler)."""
+    liste = []
+    ust_yol = os.path.join(KOK, "testler")
+    for d in sorted(os.path.join(ust_yol, d) for d in os.listdir(ust_yol)):
+        b, t = os.path.join(d, "baslangic.json"), os.path.join(d, "talepler.jsonl")
+        if os.path.isfile(b) and os.path.isfile(t):
+            ad = os.path.basename(d) + (" (örnek)" if os.path.basename(d).startswith("01") else "")
+            liste.append({"ad": ad, "baslangic": dosya_oku(b), "talepler": dosya_oku(t),
+                          "baslangic_adi": os.path.relpath(b, KOK).replace("\\", "/"),
+                          "talepler_adi": os.path.relpath(t, KOK).replace("\\", "/")})
+    return liste
+
+
+# --- canlı mod çalıştırmaları ---------------------------------------------------
+
+class CanliCalistirma:
+    def __init__(self, ayarlar, talepler):
+        self.id = uuid.uuid4().hex[:8]
+        self.ayarlar, self.talepler = ayarlar, talepler
+        self.islenen = 0
+        self.baslangic = time.perf_counter()
+        self.bitis = None
+        self.gunluk = None
+        self.denetim = None
+        self.hata = None
+        threading.Thread(target=self._calis, daemon=True).start()
+
+    def _ilerleme(self, sayi):
+        self.islenen = sayi
+
+    def _calis(self):
+        try:
+            self.gunluk = canli_calistir(self.ayarlar, self.talepler, ilerleme=self._ilerleme)
+            self.denetim = gunluk_denetle(self.ayarlar, self.talepler, self.gunluk)
+        except Exception as e:  # arayüze gösterilir
+            self.hata = str(e)
+        self.bitis = time.perf_counter()
+
+    def durum(self) -> dict:
+        bitti = self.bitis is not None
+        gecen = (self.bitis if bitti else time.perf_counter()) - self.baslangic
+        cevap = {"id": self.id, "islenen": self.islenen, "toplam": len(self.talepler),
+                 "gecen_ms": round(gecen * 1000), "bitti": bitti, "isci_sayisi": self.ayarlar.isci_sayisi,
+                 "hata": self.hata}
+        if bitti and self.gunluk is not None:
+            cevap["denetim"] = self.denetim
+            cevap["gunluk"] = self.gunluk
+        return cevap
+
+
+CALISTIRMALAR: dict = {}
+
+
+# --- HTTP ----------------------------------------------------------------------
+
+class Isleyici(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # konsolu sessiz tut
+        pass
+
+    def _json(self, veri, kod=200):
+        govde = json.dumps(veri, ensure_ascii=False).encode("utf-8")
+        self.send_response(kod)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(govde)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(govde)
+
+    def _statik(self, yol):
+        if yol == "/":
+            yol = "/index.html"
+        dosya = os.path.normpath(os.path.join(STATIK, yol.lstrip("/")))
+        if not dosya.startswith(STATIK) or not os.path.isfile(dosya):
+            self.send_error(404)
+            return
+        with open(dosya, "rb") as f:
+            govde = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ICERIK_TURLERI.get(os.path.splitext(dosya)[1], "application/octet-stream"))
+        self.send_header("Content-Length", str(len(govde)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(govde)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/api/ornekler":
+            return self._json(ornek_senaryolar())
+        if url.path == "/api/canli/durum":
+            c = CALISTIRMALAR.get(parse_qs(url.query).get("id", [""])[0])
+            return self._json(c.durum() if c else {"hata": "çalıştırma bulunamadı"}, 200 if c else 404)
+        return self._statik(url.path)
+
+    def do_POST(self):
+        try:
+            uzunluk = int(self.headers.get("Content-Length", 0))
+            govde = json.loads(self.rfile.read(uzunluk) or b"{}")
+            if not isinstance(govde, dict):
+                raise ValueError("istek gövdesi bir JSON nesnesi olmalı")
+            yol = urlparse(self.path).path
+
+            if yol == "/api/simule":
+                ayarlar, talepler = girdileri_oku(govde)
+                sonuc = simule_et(ayarlar, talepler, iz=True)
+                return self._json({"ayarlar": ayarlar_ozeti(ayarlar), "talepler": talep_ozetleri(talepler), **sonuc})
+
+            if yol == "/api/karsilastir":
+                ayarlar, talepler = girdileri_oku(govde)
+                ozetler, kodlar = {}, {}
+                for p in POLITIKALAR:
+                    r = simule_et(ayarlar.degistir(politika=p), talepler)
+                    ozetler[p] = r["ozet"]
+                    kodlar[p] = {s["no"]: s.get("kod", s["durum"]) for s in r["sonuclar"]}
+                satirlar = []
+                for t in talep_ozetleri(talepler):
+                    sonuclar = {p: kodlar[p][t["no"]] for p in POLITIKALAR}
+                    satirlar.append({**t, "sonuclar": sonuclar, "degisti": len(set(sonuclar.values())) > 1})
+                return self._json({"politikalar": list(POLITIKALAR), "ozetler": ozetler, "talepler": satirlar,
+                                   "ayarlar": ayarlar_ozeti(ayarlar)})
+
+            if yol == "/api/canli/baslat":
+                ayarlar, talepler = girdileri_oku(govde)
+                c = CanliCalistirma(ayarlar, talepler)
+                CALISTIRMALAR[c.id] = c
+                return self._json(c.durum())
+
+            return self._json({"hata": "bilinmeyen adres"}, 404)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            mesaj = f"Eksik alan: {e}" if isinstance(e, KeyError) else str(e)
+            return self._json({"hata": mesaj}, 400)
+        except Exception as e:  # beklenmeyen hata: sunucu çökmesin, arayüz mesajı göstersin
+            return self._json({"hata": f"Sunucu hatası: {e}"}, 500)
+
+
+def main():
+    port = 8765
+    if "--port" in sys.argv:
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+    sunucu = ThreadingHTTPServer(("127.0.0.1", port), Isleyici)
+    print(f"Arayüz hazır: http://localhost:{port}  (durdurmak için Ctrl+C)")
+    try:
+        sunucu.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+
+# ==================== web/static/index.html ====================
+
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kayıt Haftası Rezervasyon Sunucusu</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect x=%222%22 y=%226%22 width=%2217%22 height=%226%22 rx=%222%22 fill=%22%234c6ef5%22/%3E%3Crect x=%229%22 y=%2214%22 width=%2221%22 height=%226%22 rx=%222%22 fill=%22%232f9e44%22/%3E%3Crect x=%224%22 y=%2222%22 width=%2212%22 height=%226%22 rx=%222%22 fill=%22%23e03131%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="ust">
+  <div class="marka">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="17" height="6" rx="2"/><rect x="9" y="14" width="21" height="6" rx="2"/><rect x="4" y="22" width="12" height="6" rx="2"/></svg>
+    <div>
+      <h1>Kayıt Haftası Rezervasyon Sunucusu</h1>
+      <p>İşlem zamanlama · eşzamanlılık · kilitler</p>
+    </div>
+  </div>
+</header>
+
+<div class="duzen">
+  <aside class="yan">
+    <section class="blok">
+      <h2>Girdi</h2>
+      <label class="alan-etiket" for="senaryo">Hazır senaryo</label>
+      <select id="senaryo"></select>
+      <div class="dosyalar">
+        <label class="dosya">
+          <input type="file" id="dosyaBaslangic" accept=".json,application/json">
+          <span class="dosya-tur">Başlangıç</span>
+          <span class="dosya-ad" id="adBaslangic">—</span>
+          <span class="dosya-sec">Değiştir</span>
+        </label>
+        <label class="dosya">
+          <input type="file" id="dosyaTalepler" accept=".jsonl,.json,.txt">
+          <span class="dosya-tur">Talepler</span>
+          <span class="dosya-ad" id="adTalepler">—</span>
+          <span class="dosya-sec">Değiştir</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="blok">
+      <div class="blok-baslik">
+        <h2>Parametreler</h2>
+        <button class="metin-dugme" id="dosyayaDon" hidden title="Başlangıç dosyasındaki değerlere dön">Dosyadaki değerler</button>
+      </div>
+      <div class="segment" id="politika" role="radiogroup" aria-label="Politika">
+        <button data-p="FCFS" role="radio">FCFS</button>
+        <button data-p="SJF" role="radio">SJF</button>
+        <button data-p="ONCELIK" role="radio">ÖNCELİK</button>
+        <button data-p="RR" role="radio">RR</button>
+      </div>
+      <div class="adimlar" id="adimlar"></div>
+    </section>
+
+    <section class="blok ozet-blok">
+      <h2>Özet <span class="ince" id="ozetPolitika"></span></h2>
+      <div class="olcuter" id="ozet"></div>
+    </section>
+    <div class="mesaj" id="mesaj" role="status" hidden></div>
+  </aside>
+
+  <main class="ana">
+    <nav class="sekmeler" role="tablist">
+      <button role="tab" data-s="sim" class="aktif">Simülasyon</button>
+      <button role="tab" data-s="kar">Politika karşılaştırması</button>
+      <button role="tab" data-s="canli">Canlı mod</button>
+    </nav>
+
+    <!-- SİMÜLASYON -->
+    <section class="sekme aktif" id="s-sim">
+      <div class="kart gantt-kart">
+        <div class="kart-baslik">
+          <h3>İşçi zaman çizelgesi</h3>
+          <div class="lejant">
+            <span><i class="l-ara"></i>Parça (kuantum)</span>
+            <span><i class="l-tamam"></i>Son parça · TAMAM</span>
+            <span><i class="l-red"></i>Son parça · RED</span>
+            <span><i class="l-baglam"></i>Bağlam değişimi</span>
+          </div>
+          <div class="yakinlik">
+            <button class="ikon-dugme" id="uzaklas" title="Uzaklaştır (−)">−</button>
+            <button class="metin-dugme" id="sigdir" title="Tamamını sığdır (0)">Sığdır</button>
+            <button class="ikon-dugme" id="yakinlas" title="Yakınlaştır (+)">+</button>
+          </div>
+        </div>
+        <div class="gantt">
+          <div class="gantt-etiketler" id="ganttEtiket"></div>
+          <div class="gantt-kaydir" id="ganttKaydir"><svg id="gantt"></svg></div>
+        </div>
+        <div class="zaman-cubugu">
+          <button class="ikon-dugme" id="oncekiOlay" title="Önceki olay anı (←)">‹</button>
+          <input type="range" id="zaman" min="0" max="100" value="0" step="1" aria-label="Zaman">
+          <button class="ikon-dugme" id="sonrakiOlay" title="Sonraki olay anı (→)">›</button>
+          <div class="zaman-goster"><span>t =</span><b id="zamanDeger">0</b><span>ms</span></div>
+        </div>
+      </div>
+
+      <div class="alt-izgara">
+        <div class="kart durum-kart">
+          <div class="kart-baslik"><h3 id="anBaslik">t = 0 ms anında</h3></div>
+          <div class="durum-govde">
+            <div class="durum-bolum">
+              <h4>Hazır kuyruk <span class="ince" id="kuyrukNot"></span></h4>
+              <div class="kuyruk" id="kuyruk"></div>
+            </div>
+            <div class="durum-bolum">
+              <h4>İşçiler</h4>
+              <div class="isciler" id="isciler"></div>
+            </div>
+            <div class="durum-bolum">
+              <h4>Slot sahipleri</h4>
+              <div class="slotlar" id="slotlar"></div>
+            </div>
+            <div class="sonuclanan" id="sonuclanan"></div>
+          </div>
+        </div>
+
+        <div class="kart tablo-kart">
+          <div class="kart-baslik">
+            <h3>Talep tablosu</h3>
+            <span class="ince">Sütun başlığına tıklayarak sıralayın · satır seçimi çizelgede vurgulanır</span>
+          </div>
+          <div class="tablo-kaydir"><table class="tablo" id="talepTablosu"></table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- KARŞILAŞTIRMA -->
+    <section class="sekme" id="s-kar">
+      <div class="kart">
+        <div class="kart-baslik">
+          <h3>Aynı talepler dört politikada</h3>
+          <span class="ince" id="karNot"></span>
+        </div>
+        <div class="kar-olcu" id="karOlcu"></div>
+      </div>
+      <div class="kart kar-tablo-kart">
+        <div class="kart-baslik">
+          <h3>Talep sonuçları</h3>
+          <label class="anahtar"><input type="checkbox" id="yalnizDegisen"> Yalnızca sonucu değişenler</label>
+          <span class="ince" id="degisenSayi"></span>
+        </div>
+        <div class="tablo-kaydir"><table class="tablo" id="karTablo"></table></div>
+      </div>
+    </section>
+
+    <!-- CANLI -->
+    <section class="sekme" id="s-canli">
+      <div class="kart canli-ust">
+        <div class="canli-kontrol">
+          <button class="birincil" id="canliBaslat">Canlı modu başlat</button>
+          <p class="ince" id="canliNot"></p>
+        </div>
+        <div class="canli-sayac">
+          <div class="olcu"><span>İşlenen talep</span><b id="canliIslenen">0 / 0</b></div>
+          <div class="olcu"><span>Geçen süre</span><b id="canliSure">0 ms</b></div>
+          <div class="olcu"><span>Kabul / Red</span><b id="canliKabul">—</b></div>
+        </div>
+        <div class="ilerleme"><div id="canliCubuk"></div></div>
+        <div class="denetim" id="canliDenetim" hidden></div>
+      </div>
+      <div class="canli-izgara">
+        <div class="kart">
+          <div class="kart-baslik"><h3>Çalıştırma geçmişi</h3><span class="ince" id="gecmisNot"></span></div>
+          <div class="tablo-kaydir"><table class="tablo" id="gecmisTablo"></table></div>
+        </div>
+        <div class="kart">
+          <div class="kart-baslik"><h3>İşlem günlüğü</h3><span class="ince">uygulama sırasıyla (sira)</span></div>
+          <div class="tablo-kaydir"><table class="tablo" id="gunlukTablo"></table></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
+
+# ==================== web/static/app.js ====================
+
+/* Kayıt Haftası Rezervasyon Sunucusu — arayüz.
+ *
+ * Bu dosyada ZAMANLAMA veya REZERVASYON KURALI YOKTUR. Tarayıcı yalnızca
+ * dosya içeriğini ve ekrandaki parametreleri sunucuya gönderir, sunucunun
+ * döndürdüğü sonuçları (parçalar, olay anlarındaki durum, sonuç satırları)
+ * çizer. Tüm hesaplar sunucu/ paketindeki Python kodunda yapılır.
+ */
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const PARAMETRELER = [
+  { ad: "isci_sayisi", etiket: "İşçi sayısı", adim: 1 },
+  { ad: "kuantum_ms", etiket: "Kuantum", birim: "ms", adim: 5 },
+  { ad: "baglam_ms", etiket: "Bağlam değişimi", birim: "ms", adim: 1 },
+  { ad: "yaslanma_ms", etiket: "Yaşlanma", birim: "ms", adim: 10 },
+];
+
+const durum = {
+  senaryolar: [],
+  baslangic: "", talepler: "",
+  baslangicAdi: "", taleplerAdi: "",
+  dosyaParam: null,      // başlangıç dosyasındaki değerler (sunucudan)
+  param: null,           // ekrandaki değerler
+  sonuc: null,           // /api/simule cevabı
+  t: 0,
+  secili: null,          // seçili talep no
+  siralama: { alan: "no", yon: 1 },
+  yakinlik: 1,
+  sekme: "sim",
+  karsilastirma: null,
+  canliGecmis: [],
+  istekNo: 0,
+};
+
+// ------------------------------------------------------------------ sunucu
+async function api(yol, govde) {
+  const cevap = await fetch(yol, govde === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(govde),
+  });
+  const veri = await cevap.json();
+  if (!cevap.ok) throw new Error(veri.hata || cevap.statusText);
+  return veri;
+}
+
+function girdi(paramlarla = true) {
+  return { baslangic: durum.baslangic, talepler: durum.talepler, parametreler: paramlarla ? durum.param : null };
+}
+
+function mesaj(metin) {
+  const m = $("#mesaj");
+  m.hidden = !metin;
+  m.textContent = metin || "";
+}
+
+async function simuleEt({ dosyadan = false } = {}) {
+  const no = ++durum.istekNo;
+  $("#ozet").classList.add("yukleniyor");
+  try {
+    const sonuc = await api("/api/simule", girdi(!dosyadan));
+    if (no !== durum.istekNo) return;           // daha yeni bir istek var
+    mesaj("");
+    if (dosyadan) {
+      const a = sonuc.ayarlar;
+      durum.dosyaParam = { politika: a.politika, isci_sayisi: a.isci_sayisi, kuantum_ms: a.kuantum_ms,
+                           baglam_ms: a.baglam_ms, yaslanma_ms: a.yaslanma_ms };
+      durum.param = { ...durum.dosyaParam };
+      durum.yakinlik = 1;
+      durum.secili = null;
+    }
+    durum.sonuc = sonuc;
+    durum.t = Math.min(durum.t, sonuc.ozet.toplam_sure_ms);
+    durum.karsilastirma = null;
+    cizParametreler();
+    cizHepsi();
+    if (durum.sekme === "kar") karsilastir();
+  } catch (e) {
+    if (no === durum.istekNo) mesaj(e.message);
+  } finally {
+    if (no === durum.istekNo) $("#ozet").classList.remove("yukleniyor");
+  }
+}
+
+let zamanlayici = null;
+function parametreDegisti() {
+  cizParametreler();
+  clearTimeout(zamanlayici);
+  zamanlayici = setTimeout(() => simuleEt(), 120);   // değer değişince kendiliğinden çalıştır
+}
+
+// ------------------------------------------------------------------ girdi
+async function senaryolariYukle() {
+  durum.senaryolar = await api("/api/ornekler");
+  const sec = $("#senaryo");
+  sec.innerHTML = durum.senaryolar.map((s, i) => `<option value="${i}">${kacis(s.ad)}</option>`).join("");
+  senaryoSec(0);
+}
+
+function senaryoSec(i) {
+  const s = durum.senaryolar[i];
+  if (!s) return;
+  durum.baslangic = s.baslangic; durum.talepler = s.talepler;
+  durum.baslangicAdi = s.baslangic_adi; durum.taleplerAdi = s.talepler_adi;
+  durum.t = 0; durum.canliGecmis = [];
+  dosyaAdlariniGoster();
+  simuleEt({ dosyadan: true });
+  canliSifirla();
+}
+
+function dosyaAdlariniGoster() {
+  $("#adBaslangic").textContent = durum.baslangicAdi || "—";
+  $("#adTalepler").textContent = durum.taleplerAdi || "—";
+  $("#adBaslangic").title = durum.baslangicAdi;
+  $("#adTalepler").title = durum.taleplerAdi;
+}
+
+function dosyaBagla(inputSecici, tur) {
+  const input = $(inputSecici);
+  const etiket = input.closest(".dosya");
+  const oku = async (dosya) => {
+    if (!dosya) return;
+    const metin = await dosya.text();
+    if (tur === "baslangic") { durum.baslangic = metin; durum.baslangicAdi = dosya.name; }
+    else { durum.talepler = metin; durum.taleplerAdi = dosya.name; }
+    $("#senaryo").selectedIndex = -1;
+    durum.t = 0; durum.canliGecmis = [];
+    dosyaAdlariniGoster();
+    canliSifirla();
+    simuleEt({ dosyadan: tur === "baslangic" || !durum.dosyaParam });
+  };
+  input.addEventListener("change", () => { oku(input.files[0]); input.value = ""; });
+  etiket.addEventListener("dragover", (e) => { e.preventDefault(); etiket.classList.add("surukle"); });
+  etiket.addEventListener("dragleave", () => etiket.classList.remove("surukle"));
+  etiket.addEventListener("drop", (e) => { e.preventDefault(); etiket.classList.remove("surukle"); oku(e.dataTransfer.files[0]); });
+}
+
+// ------------------------------------------------------------------ parametreler
+function cizParametreler() {
+  const p = durum.param;
+  if (!p) return;
+  document.querySelectorAll("#politika button").forEach((b) => b.setAttribute("aria-checked", b.dataset.p === p.politika));
+  const kap = $("#adimlar");
+  if (!kap.children.length) {
+    kap.innerHTML = PARAMETRELER.map((t) => `
+      <div class="adim" data-ad="${t.ad}">
+        <div class="adim-ad">${t.etiket}${t.birim ? ` <span class="ince">(${t.birim})</span>` : ""}</div>
+        <div class="sayac">
+          <button data-yon="-1" aria-label="${t.etiket} azalt">−</button>
+          <input type="number" step="${t.adim}" aria-label="${t.etiket}">
+          <button data-yon="1" aria-label="${t.etiket} artır">+</button>
+        </div>
+      </div>`).join("");
+    kap.querySelectorAll(".adim").forEach((satir) => {
+      const tanim = PARAMETRELER.find((t) => t.ad === satir.dataset.ad);
+      const input = satir.querySelector("input");
+      satir.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+        durum.param[tanim.ad] = durum.param[tanim.ad] + Number(b.dataset.yon) * tanim.adim;
+        parametreDegisti();
+      }));
+      input.addEventListener("change", () => {
+        const deger = Math.round(Number(input.value));
+        durum.param[tanim.ad] = Number.isFinite(deger) ? deger : durum.param[tanim.ad];
+        parametreDegisti();
+      });
+    });
+  }
+  kap.querySelectorAll(".adim").forEach((satir) => {
+    const tanim = PARAMETRELER.find((t) => t.ad === satir.dataset.ad);
+    satir.querySelector("input").value = p[tanim.ad];
+    satir.classList.toggle("degisti", durum.dosyaParam && p[tanim.ad] !== durum.dosyaParam[tanim.ad]);
+  });
+  const farkli = durum.dosyaParam && Object.keys(durum.dosyaParam).some((k) => durum.dosyaParam[k] !== p[k]);
+  $("#dosyayaDon").hidden = !farkli;
+}
+
+// ------------------------------------------------------------------ çizim
+function cizHepsi() {
+  cizOzet();
+  cizGantt();
+  cizZaman();
+  cizTablo();
+}
+
+function olcuHtml(o) {
+  return [
+    ["Toplam süre", `${o.toplam_sure_ms} ms`], ["Toplam bekleme", `${o.toplam_bekleme_ms} ms`],
+    ["En uzun bekleme", `${o.en_uzun_bekleme_ms} ms`], ["Bağlam değişimi", o.baglam_degisimi],
+    ["Kabul (TAMAM)", o.tamam, "tamam"], ["Red", o.red, "red"],
+  ].map(([e, d, c]) => `<div class="olcu ${c || ""}"><span>${e}</span><b>${d}</b></div>`).join("");
+}
+
+function cizOzet() {
+  if (!durum.sonuc) return;
+  $("#ozet").innerHTML = olcuHtml(durum.sonuc.ozet);
+  $("#ozetPolitika").textContent = "· " + durum.sonuc.ayarlar.politika;
+}
+
+// --- gantt ---
+const SATIR = 42, KUTU = 28, UST = 26;
+// Ölçek (piksel/ms) yalnızca çizelge çizilirken hesaplanır ve saklanır. Zaman imleci
+// her hareket ettiğinde genişliği yeniden ölçmek, büyük SVG'nin baştan yerleşimini
+// zorladığı için 2000 talepte belirgin takılmaya yol açıyordu.
+let sakliOlcek = 1;
+function olcekHesapla() {
+  const kap = $("#ganttKaydir");
+  const toplam = Math.max(1, durum.sonuc.ozet.toplam_sure_ms);
+  sakliOlcek = (Math.max(100, kap.clientWidth - 24) / toplam) * durum.yakinlik;
+  return sakliOlcek;
+}
+function olcek() { return sakliOlcek; }
+
+function guzelAdim(pikselPerMs) {
+  const hedef = 70 / pikselPerMs;
+  const us = Math.pow(10, Math.floor(Math.log10(hedef)));
+  for (const k of [1, 2, 5, 10]) if (k * us >= hedef) return Math.max(1, k * us);
+  return us * 10;
+}
+
+function cizGantt() {
+  const s = durum.sonuc;
+  if (!s) return;
+  const n = s.ayarlar.isci_sayisi;
+  $("#ganttEtiket").innerHTML = Array.from({ length: n }, (_, i) => `<div>İşçi ${i + 1}</div>`).join("");
+  const k = olcekHesapla();
+  const toplam = Math.max(1, s.ozet.toplam_sure_ms);
+  const gen = Math.ceil(toplam * k) + 24;
+  const yuk = UST + n * SATIR + 4;
+  const svg = $("#gantt");
+  svg.setAttribute("width", gen);
+  svg.setAttribute("height", yuk);
+  const x = (ms) => 8 + ms * k;
+  const parcalar = [];
+  parcalar.push(`<defs><pattern id="tarama" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <rect width="6" height="6" fill="#f1f3f5"/><line x1="0" y1="0" x2="0" y2="6" stroke="#adb5bd" stroke-width="2.4"/></pattern></defs>`);
+  for (let i = 0; i < n; i++) parcalar.push(`<rect class="satir-zemin${i % 2 ? " tek" : ""}" x="0" y="${UST + i * SATIR}" width="${gen}" height="${SATIR}"/>`);
+
+  // eksen + olay anı izleri
+  const adim = guzelAdim(k);
+  const eksen = [`<g class="eksen">`];
+  for (let ms = 0; ms <= toplam; ms += adim) {
+    eksen.push(`<line x1="${x(ms)}" y1="${UST - 6}" x2="${x(ms)}" y2="${yuk}" stroke-dasharray="${ms ? "2 3" : ""}"/>`,
+               `<text x="${x(ms) + 3}" y="${UST - 12}">${ms}</text>`);
+  }
+  eksen.push("</g>");
+  parcalar.push(eksen.join(""));
+  const izler = s.anlar.map((a) => `<line class="olay-izi" x1="${x(a.t)}" x2="${x(a.t)}" y1="${UST - 4}" y2="${UST}"/>`);
+  parcalar.push(`<g>${izler.join("")}</g>`);
+
+  for (const p of s.parcalar) {
+    const sinif = p.tur === "baglam" ? "baglam" : p.son ? (p.durum === "TAMAM" ? "tamam" : "red") : "ara";
+    const x0 = x(p.bas), w = Math.max(1.5, (p.bit - p.bas) * k);
+    const y = UST + (p.isci - 1) * SATIR + (SATIR - KUTU) / 2;
+    const bilgi = p.tur === "baglam" ? `Bağlam değişimi → T${p.no}` :
+      `Talep ${p.no} · ${p.son ? (p.durum === "TAMAM" ? "son parça, TAMAM" : "son parça, RED") : "kuantum doldu, kuyruğa döner"}`;
+    let ic = `<rect x="${x0}" y="${y}" width="${w}" height="${KUTU}"/>`;
+    if (p.tur !== "baglam" && w >= 14) ic += `<text x="${x0 + w / 2}" y="${y + KUTU / 2}">${p.no}</text>`;
+    if (sinif === "red" && w >= 22) {
+      const cx = x0 + w - 5, cy = y + 5;
+      ic += `<path class="carpi" d="M${cx - 2.5} ${cy - 2.5}L${cx + 2.5} ${cy + 2.5}M${cx + 2.5} ${cy - 2.5}L${cx - 2.5} ${cy + 2.5}"/>`;
+    }
+    parcalar.push(`<g class="parca ${sinif}${durum.secili === p.no ? " secili" : ""}" data-no="${p.no}">
+      <title>${bilgi}\n${p.bas}–${p.bit} ms</title>${ic}</g>`);
+  }
+  parcalar.push(`<g class="imlec" id="imlec"><line y1="${UST - 18}" y2="${yuk}"/><rect y="${UST - 26}" width="0" height="14" rx="3"/><text y="${UST - 19}"></text></g>`);
+  svg.innerHTML = parcalar.join("");
+  svg.classList.toggle("secim-var", durum.secili !== null);
+  imleciTasi();
+}
+
+function imleciTasi() {
+  const s = durum.sonuc;
+  if (!s) return;
+  const imlec = $("#imlec");
+  if (!imlec) return;
+  const xx = 8 + durum.t * olcek();
+  const etiket = `${durum.t}`;
+  const gen = etiket.length * 6.5 + 10;
+  imlec.querySelector("line").setAttribute("x1", xx);
+  imlec.querySelector("line").setAttribute("x2", xx);
+  const r = imlec.querySelector("rect");
+  r.setAttribute("x", xx - gen / 2); r.setAttribute("width", gen);
+  const t = imlec.querySelector("text");
+  t.setAttribute("x", xx); t.textContent = etiket;
+}
+
+// --- zamanda gezinme ---
+function anIndeksi(t) {   // t'ye eşit ya da küçük son olay anı (ikili arama)
+  const anlar = durum.sonuc.anlar;
+  let lo = 0, hi = anlar.length - 1, sonuc = -1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (anlar[m].t <= t) { sonuc = m; lo = m + 1; } else hi = m - 1;
+  }
+  return sonuc;
+}
+
+function zamanaGit(t) {
+  if (!durum.sonuc) return;
+  durum.t = Math.max(0, Math.min(Math.round(t), durum.sonuc.ozet.toplam_sure_ms));
+  cizZaman();
+}
+
+function cizZaman() {
+  const s = durum.sonuc;
+  if (!s) return;
+  const t = durum.t;
+  const aralik = $("#zaman");
+  aralik.max = s.ozet.toplam_sure_ms;
+  aralik.value = t;
+  $("#zamanDeger").textContent = t;
+  $("#anBaslik").textContent = `t = ${t} ms anında`;
+  imleciTasi();
+
+  const i = anIndeksi(t);
+  const an = i >= 0 ? s.anlar[i] : { t: 0, kuyruk: [], isciler: [], sahipler: {}, sonuclanan: [], oncelikler: null };
+  const talepler = s.talepler;
+
+  // hazır kuyruk
+  $("#kuyrukNot").textContent = s.ayarlar.politika === "RR" ? "(kuyruk sırası)" : "(seçilme sırası)";
+  $("#kuyruk").innerHTML = an.kuyruk.length ? an.kuyruk.map((no, j) => {
+    const ek = an.oncelikler ? `<small>öncelik ${an.oncelikler[no]}</small>` : "";
+    const tal = talepler[no - 1];
+    return `<span class="tk${j === 0 ? " ilk" : ""}" data-no="${no}" title="${tal.kullanici} · ${tal.tur} · ${kacis(tal.istek)} · işlem ${tal.islem_ms} ms">T${no}${ek}</span>`;
+  }).join("") : `<span class="bos">boş</span>`;
+
+  // işçiler: t anını kapsayan parça
+  const satirlar = [];
+  for (let w = 1; w <= s.ayarlar.isci_sayisi; w++) {
+    const p = s.parcalar.find((pp) => pp.isci === w && pp.bas <= t && t < pp.bit);
+    if (!p) satirlar.push(`<div class="isci-satir"><b>İşçi ${w}</b><div class="isci-durum"><span class="bos">boşta</span><span></span></div></div>`);
+    else if (p.tur === "baglam") satirlar.push(`<div class="isci-satir"><b>İşçi ${w}</b><div class="isci-durum baglam"><span>bağlam değişimi → <b>T${p.no}</b></span><span>${p.bas}–${p.bit}</span></div></div>`);
+    else satirlar.push(`<div class="isci-satir"><b>İşçi ${w}</b><div class="isci-durum calisiyor"><span><b>T${p.no}</b> çalışıyor · ${kacis(talepler[p.no - 1].istek)}</span><span>${p.bas}–${p.bit}</span></div></div>`);
+  }
+  $("#isciler").innerHTML = satirlar.join("");
+
+  // slotlar
+  $("#slotlar").innerHTML = s.ayarlar.kaynaklar.map((k) => {
+    const hucreler = [];
+    for (let sl = 1; sl <= k.slot_sayisi; sl++) {
+      const anahtar = `${k.id}#${sl}`;
+      const sahip = an.sahipler[anahtar];
+      hucreler.push(sahip
+        ? `<span class="slot dolu" style="background:${renk(sahip)}" title="${k.id} slot ${sl}: ${sahip}"><sup>${sl}</sup>${kacis(sahip)}</span>`
+        : `<span class="slot" title="${k.id} slot ${sl}: boş">${sl}</span>`);
+    }
+    return `<div class="kaynak-satir"><b>${kacis(k.id)}</b><div class="slot-dizi">${hucreler.join("")}</div></div>`;
+  }).join("");
+
+  // bu anda sonuçlananlar
+  const sonuclar = durum.sonuc.sonuclar;
+  $("#sonuclanan").innerHTML = an.t === t && an.sonuclanan.length
+    ? "Bu anda sonuçlanan: " + an.sonuclanan.map((no) => {
+        const r = sonuclar[no - 1];
+        return `<b>T${no}</b> ${rozet(r)}`;
+      }).join(" · ")
+    : "";
+}
+
+function olayaAtla(yon) {
+  const anlar = durum.sonuc?.anlar;
+  if (!anlar?.length) return;
+  const t = durum.t;
+  const hedef = yon > 0 ? anlar.find((a) => a.t > t) : [...anlar].reverse().find((a) => a.t < t);
+  if (hedef) zamanaGit(hedef.t);
+  else zamanaGit(yon > 0 ? durum.sonuc.ozet.toplam_sure_ms : 0);
+}
+
+// --- talep tablosu ---
+const SUTUNLAR = [
+  ["no", "No", "sayi"], ["tur", "Tür"], ["kullanici", "Kullanıcı"], ["istek", "İstek", "sabit"],
+  ["varis_ms", "Varış", "sayi"], ["islem_ms", "İşlem", "sayi"], ["baslama_ms", "Başlama", "sayi"],
+  ["bitis_ms", "Bitiş", "sayi"], ["bekleme_ms", "Bekleme", "sayi"], ["isci", "İşçi", "sayi"], ["sonuc", "Sonuç"],
+];
+
+function rozet(r) {
+  return r.durum === "TAMAM" ? `<span class="rozet tamam">TAMAM</span>` : `<span class="rozet red">${r.kod}</span>`;
+}
+
+function tabloSatirlari() {
+  const s = durum.sonuc;
+  return s.talepler.map((t, i) => ({ ...t, ...s.sonuclar[i], sonuc: s.sonuclar[i].kod || "TAMAM" }));
+}
+
+function cizTablo() {
+  if (!durum.sonuc) return;
+  const { alan, yon } = durum.siralama;
+  const satirlar = tabloSatirlari().sort((a, b) => {
+    const x = a[alan], y = b[alan];
+    const fark = typeof x === "number" ? x - y : String(x).localeCompare(String(y), "tr");
+    return (fark || a.no - b.no) * yon;
+  });
+  const bas = SUTUNLAR.map(([a, e, c]) =>
+    `<th class="siralanir ${c === "sayi" ? "sayi" : ""}" data-alan="${a}">${e}${alan === a ? `<span class="ok">${yon > 0 ? "▲" : "▼"}</span>` : ""}</th>`).join("");
+  const govde = satirlar.map((r) => `<tr data-no="${r.no}" class="${durum.secili === r.no ? "secili" : ""}">
+      <td class="sayi">${r.no}</td><td class="tur">${r.tur}</td><td>${kacis(r.kullanici ?? "")}</td>
+      <td class="sabit">${kacis(r.istek)}</td><td class="sayi">${r.varis_ms}</td><td class="sayi">${r.islem_ms}</td>
+      <td class="sayi">${r.baslama_ms}</td><td class="sayi">${r.bitis_ms}</td><td class="sayi">${r.bekleme_ms}</td>
+      <td class="sayi">${r.isci}</td><td>${rozet(r)}</td></tr>`).join("");
+  $("#talepTablosu").innerHTML = `<thead><tr>${bas}</tr></thead><tbody>${govde}</tbody>`;
+}
+
+function talepSec(no, zamanaGec = false) {
+  durum.secili = durum.secili === no && !zamanaGec ? null : no;
+  if (durum.secili !== null && zamanaGec) {
+    const r = durum.sonuc.sonuclar[no - 1];
+    zamanaGit(r.bitis_ms);
+    ganttaKaydir(r.baslama_ms, r.bitis_ms);
+  }
+  cizGantt();
+  cizTablo();
+  const satir = document.querySelector(`#talepTablosu tr[data-no="${no}"]`);
+  if (satir && durum.secili !== null) satir.scrollIntoView({ block: "nearest" });
+}
+
+function ganttaKaydir(a, b) {
+  const kap = $("#ganttKaydir");
+  const k = olcek();
+  const x0 = 8 + a * k, x1 = 8 + b * k;
+  if (x0 < kap.scrollLeft || x1 > kap.scrollLeft + kap.clientWidth) kap.scrollLeft = Math.max(0, x0 - 60);
+}
+
+// ------------------------------------------------------------------ karşılaştırma
+async function karsilastir() {
+  if (!durum.baslangic) return;
+  $("#karNot").textContent = "hesaplanıyor…";
+  try {
+    durum.karsilastirma = await api("/api/karsilastir", girdi());
+    cizKarsilastirma();
+  } catch (e) {
+    $("#karNot").textContent = "";
+    mesaj(e.message);
+  }
+}
+
+function cizKarsilastirma() {
+  const k = durum.karsilastirma;
+  if (!k) return;
+  const aktif = durum.param.politika;
+  const a = k.ayarlar;
+  $("#karNot").textContent = `${a.isci_sayisi} işçi · kuantum ${a.kuantum_ms} ms · bağlam ${a.baglam_ms} ms · yaşlanma ${a.yaslanma_ms} ms`;
+  const olculer = [
+    ["toplam_sure_ms", "Toplam süre (ms)"], ["toplam_bekleme_ms", "Toplam bekleme (ms)"],
+    ["en_uzun_bekleme_ms", "En uzun bekleme (ms)"], ["baglam_degisimi", "Bağlam değişimi"],
+    ["tamam", "Kabul (TAMAM)"], ["red", "Red"],
+  ];
+  const bas = `<tr><th>Ölçü</th>${k.politikalar.map((p) => `<th class="p ${p === aktif ? "aktif-p" : ""}">${p === "ONCELIK" ? "ÖNCELİK" : p}</th>`).join("")}</tr>`;
+  const govde = olculer.map(([alan, etiket]) => {
+    const degerler = k.politikalar.map((p) => k.ozetler[p][alan]);
+    const en = Math.min(...degerler);
+    const fark = Math.max(...degerler) - en;
+    return `<tr><td>${etiket}</td>${k.politikalar.map((p, i) => {
+      // Yoğunluk tonu: satırdaki en küçük değer en açık (%6), en büyük en koyu (%38); yorum içermez.
+      const yuzde = fark === 0 ? 6 : 6 + ((degerler[i] - en) / fark) * 32;
+      return `
+      <td class="deger ${p === aktif ? "aktif-p" : ""}" style="background:color-mix(in srgb, var(--vurgu) ${yuzde.toFixed(1)}%, transparent)">${degerler[i]}</td>`;
+    }).join("")}</tr>`;
+  }).join("");
+  $("#karOlcu").innerHTML = `<table><thead>${bas}</thead><tbody>${govde}</tbody></table>`;
+
+  const degisenler = k.talepler.filter((t) => t.degisti);
+  $("#degisenSayi").textContent = `${degisenler.length} / ${k.talepler.length} talebin sonucu politikaya göre değişiyor`;
+  const yalniz = $("#yalnizDegisen").checked;
+  const liste = yalniz ? degisenler : k.talepler;
+  const tbas = `<tr><th class="sayi">No</th><th>Kullanıcı</th><th>Tür</th><th>İstek</th>${k.politikalar.map((p) =>
+    `<th class="${p === aktif ? "aktif-p" : ""}">${p === "ONCELIK" ? "ÖNCELİK" : p}</th>`).join("")}<th></th></tr>`;
+  const tgovde = liste.map((t) => `<tr class="${t.degisti ? "degisti" : ""}" data-no="${t.no}">
+      <td class="sayi">${t.no}</td><td>${kacis(t.kullanici ?? "")}</td><td class="tur">${t.tur}</td><td class="sabit">${kacis(t.istek)}</td>
+      ${k.politikalar.map((p) => `<td class="${p === aktif ? "aktif-p" : ""}">${rozet({ durum: t.sonuclar[p] === "TAMAM" ? "TAMAM" : "RED", kod: t.sonuclar[p] })}</td>`).join("")}
+      <td class="ince">${t.degisti ? "değişiyor" : ""}</td></tr>`).join("")
+    || `<tr><td colspan="9" class="ince" style="padding:14px">Bu dosyada sonucu politikaya göre değişen talep yok.</td></tr>`;
+  $("#karTablo").innerHTML = `<thead>${tbas}</thead><tbody>${tgovde}</tbody>`;
+}
+
+// ------------------------------------------------------------------ canlı mod
+let canliZamanlayici = null;
+function canliSifirla() {
+  clearTimeout(canliZamanlayici);
+  $("#canliBaslat").disabled = false;
+  $("#canliIslenen").textContent = "0 / 0";
+  $("#canliSure").textContent = "0 ms";
+  $("#canliKabul").textContent = "—";
+  $("#canliCubuk").style.width = "0";
+  $("#canliCubuk").parentElement.classList.remove("bitti");
+  $("#canliDenetim").hidden = true;
+  $("#gunlukTablo").innerHTML = "";
+  cizGecmis();
+}
+
+async function canliBaslat() {
+  const dugme = $("#canliBaslat");
+  dugme.disabled = true;
+  dugme.textContent = "Çalışıyor…";
+  $("#canliDenetim").hidden = true;
+  $("#canliCubuk").parentElement.classList.remove("bitti");
+  try {
+    let d = await api("/api/canli/baslat", girdi());
+    const sorgula = async () => {
+      d = await api(`/api/canli/durum?id=${d.id}`);
+      cizCanli(d);
+      if (!d.bitti) canliZamanlayici = setTimeout(sorgula, 80);
+      else {
+        dugme.disabled = false;
+        dugme.textContent = "Yeniden çalıştır";
+        if (d.denetim) {
+          durum.canliGecmis.push({ isci: d.isci_sayisi, tamam: d.denetim.tamam, red: d.denetim.red,
+                                   sure: d.gecen_ms, tutarli: d.denetim.tutarli });
+          cizGecmis();
+        }
+      }
+    };
+    cizCanli(d);
+    canliZamanlayici = setTimeout(sorgula, 60);
+  } catch (e) {
+    dugme.disabled = false;
+    dugme.textContent = "Canlı modu başlat";
+    mesaj(e.message);
+  }
+}
+
+function cizCanli(d) {
+  $("#canliIslenen").textContent = `${d.islenen} / ${d.toplam}`;
+  $("#canliSure").textContent = `${d.gecen_ms} ms`;
+  $("#canliCubuk").style.width = `${d.toplam ? (d.islenen / d.toplam) * 100 : 0}%`;
+  if (d.hata) mesaj(d.hata);
+  if (!d.bitti || !d.denetim) return;
+  $("#canliCubuk").parentElement.classList.add("bitti");
+  const den = d.denetim;
+  $("#canliKabul").innerHTML = `<span style="color:var(--tamam)">${den.tamam}</span> / <span style="color:var(--red)">${den.red}</span>`;
+  const kutu = $("#canliDenetim");
+  kutu.hidden = false;
+  kutu.className = "denetim " + (den.tutarli ? "iyi" : "kotu");
+  kutu.innerHTML = den.tutarli
+    ? `<b>✓ Günlük tutarlı.</b><span>${den.satir} satır sira sırasıyla tek iş parçacığında yeniden işlendi; her satırın durumu ve kodu aynı çıktı. Her talep günlükte tam bir kez var.</span>`
+    : `<b>✗ Günlük tutarsız.</b><div><ul>${den.hatalar.map((h) => `<li>${kacis(h)}</li>`).join("")}</ul></div>`;
+  $("#gunlukTablo").innerHTML = `<thead><tr><th class="sayi">sira</th><th class="sayi">no</th><th class="sayi">işçi</th><th>durum</th></tr></thead><tbody>${
+    d.gunluk.map((s) => `<tr><td class="sayi">${s.sira}</td><td class="sayi">${s.no}</td><td class="sayi">${s.isci}</td><td>${rozet(s)}</td></tr>`).join("")}</tbody>`;
+}
+
+function cizGecmis() {
+  const g = durum.canliGecmis;
+  const kabuller = new Set(g.map((x) => x.tamam));
+  $("#gecmisNot").textContent = g.length > 1
+    ? (kabuller.size > 1 ? `kabul sayısı çalıştırmadan çalıştırmaya değişti: ${[...kabuller].join(", ")}` : "kabul sayısı şimdiye kadar aynı; tekrar deneyin")
+    : "aynı dosyayı art arda çalıştırın";
+  $("#canliNot").textContent = durum.param ? `${durum.param.isci_sayisi} iş parçacığı · varış zamanları dikkate alınmaz · her talep islem_ms kadar gerçekten bekler` : "";
+  const ilk = g[0]?.tamam;
+  $("#gecmisTablo").innerHTML = `<thead><tr><th class="sayi">#</th><th class="sayi">İşçi</th><th class="sayi">Kabul</th><th class="sayi">Red</th><th class="sayi">Süre</th><th>Günlük</th></tr></thead><tbody>${
+    g.map((x, i) => `<tr class="${x.tamam !== ilk ? "farkli" : ""}"><td class="sayi">${i + 1}</td><td class="sayi">${x.isci}</td><td class="sayi">${x.tamam}</td><td class="sayi">${x.red}</td><td class="sayi">${x.sure} ms</td><td>${x.tutarli ? '<span class="rozet tamam">tutarlı</span>' : '<span class="rozet red">tutarsız</span>'}</td></tr>`).reverse().join("")
+  }</tbody>`;
+}
+
+// ------------------------------------------------------------------ yardımcılar
+function kacis(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function renk(metin) {
+  let h = 0;
+  for (const c of String(metin)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return `hsl(${(h * 47) % 360} 55% 46%)`;
+}
+
+// ------------------------------------------------------------------ olaylar
+function baglaOlaylar() {
+  $("#senaryo").addEventListener("change", (e) => senaryoSec(Number(e.target.value)));
+  dosyaBagla("#dosyaBaslangic", "baslangic");
+  dosyaBagla("#dosyaTalepler", "talepler");
+  document.querySelectorAll("#politika button").forEach((b) => b.addEventListener("click", () => {
+    durum.param.politika = b.dataset.p;
+    parametreDegisti();
+    cizGecmis();
+  }));
+  $("#dosyayaDon").addEventListener("click", () => { durum.param = { ...durum.dosyaParam }; parametreDegisti(); });
+
+  document.querySelectorAll(".sekmeler button").forEach((b) => b.addEventListener("click", () => {
+    durum.sekme = b.dataset.s;
+    document.querySelectorAll(".sekmeler button").forEach((x) => x.classList.toggle("aktif", x === b));
+    document.querySelectorAll(".sekme").forEach((x) => x.classList.toggle("aktif", x.id === `s-${b.dataset.s}`));
+    if (durum.sekme === "kar") durum.karsilastirma ? cizKarsilastirma() : karsilastir();
+    if (durum.sekme === "sim") { cizGantt(); }
+    if (durum.sekme === "canli") cizGecmis();
+  }));
+  $("#yalnizDegisen").addEventListener("change", cizKarsilastirma);
+
+  // gantt: tıklama zaman seçer, parçaya tıklama talebi seçer
+  const kap = $("#ganttKaydir");
+  let surukleniyor = false;
+  const zamanFare = (e) => {
+    const kutu = $("#gantt").getBoundingClientRect();
+    zamanaGit((e.clientX - kutu.left - 8) / olcek());
+  };
+  kap.addEventListener("mousedown", (e) => {
+    const parca = e.target.closest(".parca");
+    if (parca) { talepSec(Number(parca.dataset.no)); }
+    surukleniyor = true;
+    zamanFare(e);
+  });
+  window.addEventListener("mousemove", (e) => { if (surukleniyor) zamanFare(e); });
+  window.addEventListener("mouseup", () => { surukleniyor = false; });
+  $("#zaman").addEventListener("input", (e) => zamanaGit(Number(e.target.value)));
+  $("#oncekiOlay").addEventListener("click", () => olayaAtla(-1));
+  $("#sonrakiOlay").addEventListener("click", () => olayaAtla(1));
+  const yakinlik = (c) => { durum.yakinlik = Math.max(1, Math.min(64, durum.yakinlik * c)); cizGantt(); ganttaKaydir(durum.t, durum.t); };
+  $("#yakinlas").addEventListener("click", () => yakinlik(2));
+  $("#uzaklas").addEventListener("click", () => yakinlik(0.5));
+  $("#sigdir").addEventListener("click", () => { durum.yakinlik = 1; cizGantt(); });
+  kap.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    yakinlik(e.deltaY < 0 ? 1.25 : 0.8);
+  }, { passive: false });
+
+  $("#talepTablosu").addEventListener("click", (e) => {
+    const th = e.target.closest("th.siralanir");
+    if (th) {
+      const alan = th.dataset.alan;
+      durum.siralama = { alan, yon: durum.siralama.alan === alan ? -durum.siralama.yon : 1 };
+      return cizTablo();
+    }
+    const tr = e.target.closest("tr[data-no]");
+    if (tr) talepSec(Number(tr.dataset.no), true);
+  });
+  $("#kuyruk").addEventListener("click", (e) => {
+    const tk = e.target.closest(".tk");
+    if (tk) talepSec(Number(tk.dataset.no));
+  });
+  $("#karTablo").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr[data-no]");
+    if (!tr) return;
+    document.querySelector('.sekmeler button[data-s="sim"]').click();
+    talepSec(Number(tr.dataset.no), true);
+  });
+  $("#canliBaslat").addEventListener("click", canliBaslat);
+
+  document.addEventListener("keydown", (e) => {
+    const hedef = e.target instanceof Element ? e.target : document.body;
+    if (hedef.matches("input[type=number], select") || durum.sekme !== "sim") return;
+    if (e.key === "ArrowRight") { e.preventDefault(); olayaAtla(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); olayaAtla(-1); }
+    else if (e.key === "+" || e.key === "=") yakinlik(2);
+    else if (e.key === "-") yakinlik(0.5);
+    else if (e.key === "0") { durum.yakinlik = 1; cizGantt(); }
+    else if (e.key === "Escape" && durum.secili !== null) { durum.secili = null; cizGantt(); cizTablo(); }
+  });
+  let yeniden = null;
+  window.addEventListener("resize", () => { clearTimeout(yeniden); yeniden = setTimeout(cizGantt, 100); });
+}
+
+baglaOlaylar();
+senaryolariYukle().catch((e) => mesaj("Sunucuya ulaşılamadı: " + e.message));
+
+# ==================== web/static/style.css ====================
+
+:root {
+  --zemin: #eef1f5;
+  --kart: #ffffff;
+  --cizgi: #dfe4ec;
+  --cizgi-acik: #edf0f5;
+  --yazi: #172033;
+  --yazi-2: #4a5568;
+  --yazi-3: #5f6b7d;
+  --vurgu: #3b5bdb;
+  --vurgu-acik: #e8edff;
+  --vurgu-koyu: #2b45b5;
+  --tamam: #2f9e44;
+  --tamam-acik: #d3f3dc;
+  --red: #e03131;
+  --red-acik: #ffe3e3;
+  --ara: #91a7ff;
+  --ara-koyu: #4c6ef5;
+  --uyari: #f08c00;
+  --uyari-acik: #fff4e0;
+  --golge: 0 1px 2px rgba(23, 32, 51, .06), 0 1px 1px rgba(23, 32, 51, .04);
+  --yaricap: 10px;
+  --yazi-tipi: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --sabit: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 13px/1.45 var(--yazi-tipi);
+  color: var(--yazi);
+  background: var(--zemin);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+button, input, select { font: inherit; color: inherit; }
+h1, h2, h3, h4, p { margin: 0; }
+.ince { color: var(--yazi-3); font-weight: 400; font-size: 12px; }
+[hidden] { display: none !important; }
+
+/* --- üst çubuk --- */
+.ust {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 10px 20px; background: #172033; color: #fff; flex: none;
+}
+.marka { display: flex; align-items: center; gap: 12px; }
+.logo { width: 28px; height: 28px; fill: #91a7ff; }
+.logo rect:nth-child(2) { fill: #69db7c; }
+.logo rect:nth-child(3) { fill: #ffa8a8; }
+.marka h1 { font-size: 15px; font-weight: 650; letter-spacing: .1px; }
+.marka p { font-size: 11.5px; color: #a8b3c7; }
+
+/* --- yerleşim --- */
+.duzen { flex: 1; display: grid; grid-template-columns: 284px 1fr; min-height: 0; }
+.yan {
+  background: var(--kart); border-right: 1px solid var(--cizgi); padding: 14px 16px;
+  overflow-y: auto; display: flex; flex-direction: column; gap: 18px;
+}
+.ana { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 0 16px 14px; }
+
+.blok h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--yazi-3); font-weight: 650; margin-bottom: 8px; }
+.blok-baslik { display: flex; align-items: baseline; justify-content: space-between; }
+.alan-etiket { display: block; font-size: 12px; color: var(--yazi-2); margin-bottom: 4px; }
+select {
+  width: 100%; padding: 7px 10px; border: 1px solid var(--cizgi); border-radius: 8px; background: #fff;
+  cursor: pointer;
+}
+select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--vurgu); outline-offset: 1px; }
+
+.dosyalar { display: grid; gap: 6px; margin-top: 10px; }
+.dosya {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px;
+  padding: 7px 10px; border: 1px dashed var(--cizgi); border-radius: 8px; cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.dosya:hover, .dosya.surukle { border-color: var(--vurgu); background: var(--vurgu-acik); }
+.dosya input { display: none; }
+.dosya-tur { font-size: 11px; font-weight: 600; color: var(--yazi-3); text-transform: uppercase; letter-spacing: .5px; }
+.dosya-ad { font-family: var(--sabit); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.dosya-sec { font-size: 11.5px; color: var(--vurgu); font-weight: 600; }
+
+/* politika segmenti */
+.segment { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--zemin); border-radius: 9px; padding: 3px; gap: 2px; }
+.segment button {
+  border: 0; background: transparent; padding: 6px 0; border-radius: 7px; cursor: pointer;
+  font-size: 12px; font-weight: 600; color: var(--yazi-2);
+}
+.segment button:hover { color: var(--yazi); }
+.segment button[aria-checked="true"] { background: #fff; color: var(--vurgu-koyu); box-shadow: var(--golge); }
+
+.adimlar { display: grid; gap: 6px; margin-top: 10px; }
+.adim { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; }
+.adim-ad { font-size: 12.5px; }
+.adim.degisti .adim-ad::after { content: " •"; color: var(--uyari); font-weight: 700; }
+.sayac { display: grid; grid-template-columns: 26px 54px 26px; border: 1px solid var(--cizgi); border-radius: 8px; overflow: hidden; }
+.sayac button { border: 0; background: #f6f8fb; cursor: pointer; font-size: 15px; line-height: 1; color: var(--yazi-2); }
+.sayac button:hover { background: var(--vurgu-acik); color: var(--vurgu-koyu); }
+.sayac input {
+  border: 0; border-left: 1px solid var(--cizgi); border-right: 1px solid var(--cizgi); text-align: center;
+  font-family: var(--sabit); font-size: 12.5px; padding: 5px 0; width: 100%; -moz-appearance: textfield;
+}
+.sayac input::-webkit-outer-spin-button, .sayac input::-webkit-inner-spin-button { -webkit-appearance: none; }
+
+.metin-dugme { border: 0; background: none; color: var(--vurgu); font-weight: 600; font-size: 12px; cursor: pointer; padding: 4px 6px; border-radius: 6px; }
+.metin-dugme:hover { background: var(--vurgu-acik); }
+.ikon-dugme {
+  width: 28px; height: 28px; border: 1px solid var(--cizgi); border-radius: 7px; background: #fff;
+  cursor: pointer; font-size: 16px; line-height: 1; color: var(--yazi-2);
+}
+.ikon-dugme:hover { border-color: var(--vurgu); color: var(--vurgu-koyu); }
+.birincil {
+  border: 0; background: var(--vurgu); color: #fff; font-weight: 600; padding: 9px 16px; border-radius: 8px; cursor: pointer;
+}
+.birincil:hover { background: var(--vurgu-koyu); }
+.birincil:disabled { background: #a5b4fc; cursor: progress; }
+
+/* özet */
+.olcuter { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.olcu { background: #f6f8fb; border-radius: 8px; padding: 7px 10px; }
+.olcu span { display: block; font-size: 11px; color: var(--yazi-3); }
+.olcu b { font-family: var(--sabit); font-size: 15px; font-weight: 600; }
+.olcu b span { display: inline; font-size: inherit; }
+.olcu.tamam b { color: var(--tamam); }
+.olcu.red b { color: var(--red); }
+.olcuter.yukleniyor { opacity: .5; }
+
+.mesaj { padding: 9px 11px; border-radius: 8px; font-size: 12.5px; background: var(--red-acik); color: #a51d1d; border: 1px solid #ffc9c9; }
+
+/* sekmeler */
+.sekmeler { display: flex; gap: 2px; padding: 10px 0 0; flex: none; }
+.sekmeler button {
+  border: 0; background: transparent; padding: 8px 14px 9px; font-weight: 600; color: var(--yazi-2);
+  border-bottom: 2px solid transparent; cursor: pointer;
+}
+.sekmeler button:hover { color: var(--yazi); }
+.sekmeler button.aktif { color: var(--vurgu-koyu); border-bottom-color: var(--vurgu); }
+.sekme { display: none; flex: 1; min-height: 0; flex-direction: column; gap: 12px; padding-top: 10px; }
+.sekme.aktif { display: flex; }
+
+.kart { background: var(--kart); border: 1px solid var(--cizgi); border-radius: var(--yaricap); box-shadow: var(--golge); display: flex; flex-direction: column; min-height: 0; }
+.kart-baslik { display: flex; align-items: center; gap: 14px; padding: 10px 14px; border-bottom: 1px solid var(--cizgi-acik); flex-wrap: wrap; }
+.kart-baslik h3 { font-size: 13.5px; font-weight: 650; }
+
+/* gantt */
+.gantt-kart { flex: none; }
+.lejant { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--yazi-2); margin-right: auto; }
+.lejant span { display: inline-flex; align-items: center; gap: 5px; }
+.lejant i { width: 16px; height: 10px; border-radius: 2px; display: inline-block; }
+.l-ara { background: var(--ara); }
+.l-tamam { background: var(--tamam); }
+.l-red { background: var(--red-acik); border: 1.5px dashed var(--red); }
+.l-baglam { background: repeating-linear-gradient(135deg, #adb5bd 0 2px, #f1f3f5 2px 5px); border: 1px solid #ced4da; }
+.yakinlik { display: flex; align-items: center; gap: 4px; }
+
+.gantt { display: grid; grid-template-columns: 70px 1fr; }
+.gantt-etiketler { padding-top: 26px; border-right: 1px solid var(--cizgi-acik); }
+.gantt-etiketler div { height: 42px; display: flex; align-items: center; padding-left: 14px; font-size: 12px; font-weight: 600; color: var(--yazi-2); }
+.gantt-kaydir { overflow-x: auto; overflow-y: auto; position: relative; cursor: crosshair; max-height: 38vh; }
+#gantt { display: block; }
+#gantt .eksen line { stroke: var(--cizgi); }
+#gantt .eksen text { font: 10.5px var(--sabit); fill: var(--yazi-3); }
+#gantt .olay-izi { stroke: #c5cbd6; }
+#gantt .satir-zemin { fill: transparent; }
+#gantt .satir-zemin.tek { fill: #f7f8fb; }
+#gantt .parca rect { stroke-width: 1; rx: 3; }
+#gantt .parca.ara rect { fill: var(--ara); stroke: var(--ara-koyu); }
+#gantt .parca.tamam rect { fill: var(--tamam); stroke: #237a35; }
+#gantt .parca.red rect { fill: var(--red-acik); stroke: var(--red); stroke-width: 1.6; stroke-dasharray: 4 2.5; }
+#gantt .parca.baglam rect { fill: url(#tarama); stroke: #ced4da; }
+#gantt .parca text { font: 600 10.5px var(--sabit); pointer-events: none; text-anchor: middle; dominant-baseline: central; }
+#gantt .parca.ara text, #gantt .parca.tamam text { fill: #fff; }
+#gantt .parca.red text { fill: #a51d1d; }
+#gantt .parca .carpi { stroke: var(--red); stroke-width: 1.6; }
+#gantt .parca { cursor: pointer; transition: opacity .12s; }
+#gantt.secim-var .parca:not(.secili) { opacity: .22; }
+#gantt .parca.secili rect { stroke: #172033; stroke-width: 2; stroke-dasharray: none; }
+#gantt .imlec line { stroke: #172033; stroke-width: 1.5; }
+#gantt .imlec rect { fill: #172033; }
+#gantt .imlec text { fill: #fff; font: 600 10px var(--sabit); text-anchor: middle; dominant-baseline: central; }
+
+.zaman-cubugu { display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: 8px; padding: 8px 14px 10px; border-top: 1px solid var(--cizgi-acik); }
+.zaman-cubugu input[type=range] { width: 100%; accent-color: var(--vurgu); }
+.zaman-goster { display: flex; align-items: baseline; gap: 4px; min-width: 104px; justify-content: flex-end; color: var(--yazi-3); }
+.zaman-goster b { font: 600 16px var(--sabit); color: var(--yazi); }
+
+.alt-izgara { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 320px) 1fr; gap: 12px; }
+.durum-govde { padding: 10px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.durum-bolum h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--yazi-3); margin-bottom: 6px; font-weight: 650; }
+.kuyruk { display: flex; flex-wrap: wrap; gap: 4px; min-height: 26px; }
+.kuyruk .bos, .isciler .bos { color: var(--yazi-3); font-style: italic; }
+.tk {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: var(--vurgu-acik);
+  color: var(--vurgu-koyu); font: 600 12px var(--sabit); cursor: pointer; border: 1px solid transparent;
+}
+.tk:hover { border-color: var(--vurgu); }
+.tk small { font: 500 11px var(--yazi-tipi); color: var(--yazi-2); }
+.tk.ilk { background: var(--vurgu); color: #fff; }
+.tk.ilk small { color: #dbe4ff; }
+.isciler { display: grid; gap: 4px; }
+.isci-satir { display: grid; grid-template-columns: 58px 1fr; align-items: center; gap: 8px; font-size: 12.5px; }
+.isci-satir > b { font-size: 12px; color: var(--yazi-2); }
+.isci-durum { padding: 3px 8px; border-radius: 6px; background: #f6f8fb; display: flex; justify-content: space-between; gap: 8px; }
+.isci-durum.calisiyor { background: #edf2ff; }
+.isci-durum.baglam { background: repeating-linear-gradient(135deg, #f1f3f5 0 4px, #fff 4px 8px); }
+.isci-durum span:last-child { font-family: var(--sabit); color: var(--yazi-3); font-size: 11.5px; }
+.slotlar { display: grid; gap: 5px; }
+.kaynak-satir { display: grid; grid-template-columns: 58px 1fr; align-items: center; gap: 8px; }
+.kaynak-satir > b { font: 600 11.5px var(--sabit); color: var(--yazi-2); }
+.slot-dizi { display: flex; flex-wrap: wrap; gap: 3px; }
+.slot {
+  min-width: 34px; height: 24px; border-radius: 5px; border: 1px solid var(--cizgi); display: inline-flex; align-items: center;
+  justify-content: center; font: 11px var(--sabit); color: var(--yazi-3); background: #fff; padding: 0 4px; position: relative;
+}
+.slot.dolu { color: #fff; border-color: transparent; font-weight: 600; }
+.slot sup { position: absolute; top: -1px; left: 3px; font-size: 9px; opacity: .85; }
+.sonuclanan { font-size: 12px; color: var(--yazi-2); }
+.sonuclanan:empty { display: none; }
+
+/* tablolar */
+.tablo-kart { min-width: 0; }
+.tablo-kaydir { overflow: auto; flex: 1; min-height: 0; }
+.tablo { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
+.tablo th {
+  position: sticky; top: 0; background: #f6f8fb; text-align: left; font-weight: 600; color: var(--yazi-2);
+  padding: 7px 8px; border-bottom: 1px solid var(--cizgi); white-space: nowrap; z-index: 1; font-size: 12px;
+}
+.tablo th.siralanir { cursor: pointer; user-select: none; }
+.tablo th.siralanir:hover { color: var(--yazi); }
+.tablo th .ok { color: var(--vurgu); margin-left: 3px; }
+.tablo td { padding: 5px 8px; border-bottom: 1px solid var(--cizgi-acik); white-space: nowrap; }
+.tablo td.sayi, .tablo th.sayi { text-align: right; font-family: var(--sabit); }
+.tablo td.sabit { font-family: var(--sabit); font-size: 12px; white-space: normal; min-width: 92px; max-width: 170px; }
+.tablo tbody tr { cursor: pointer; }
+.tablo tbody tr:hover td { background: #f8f9fc; }
+.tablo tbody tr.secili td { background: var(--vurgu-acik); }
+.rozet { display: inline-block; padding: 1px 8px; border-radius: 999px; font: 600 11px var(--sabit); }
+.rozet.tamam { background: var(--tamam-acik); color: #1f6f31; }
+.rozet.red { background: var(--red-acik); color: #a51d1d; }
+.tur { font-size: 11.5px; color: var(--yazi-2); }
+
+/* karşılaştırma */
+.kar-olcu { padding: 4px 14px 12px; overflow-x: auto; }
+.kar-olcu table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.kar-olcu th { text-align: left; font-weight: 600; color: var(--yazi-2); padding: 8px 10px; border-bottom: 1px solid var(--cizgi); }
+.kar-olcu th.p { text-align: center; }
+.kar-olcu th.p.aktif-p { color: var(--vurgu-koyu); }
+.kar-olcu td { padding: 7px 10px; border-bottom: 1px solid var(--cizgi-acik); }
+.kar-olcu td.deger { text-align: right; font-family: var(--sabit); width: 18%; position: relative; }
+.kar-olcu td.aktif-p { background: #f7f9ff; }
+.kar-tablo-kart { flex: 1; }
+.kar-tablo-kart tr.degisti td:first-child { box-shadow: inset 3px 0 0 var(--uyari); }
+.kar-tablo-kart tr.degisti td { background: #fffaf0; }
+.kar-tablo-kart td.aktif-p, .kar-tablo-kart th.aktif-p { background: #f2f5ff; }
+.anahtar { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; margin-left: auto; }
+.anahtar input { accent-color: var(--vurgu); }
+
+/* canlı */
+.canli-ust { padding: 14px; display: grid; grid-template-columns: auto 1fr; gap: 12px 24px; align-items: center; }
+.canli-kontrol { display: flex; flex-direction: column; gap: 6px; }
+.canli-kontrol p { max-width: 320px; }
+.canli-sayac { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)); gap: 8px; }
+.ilerleme { grid-column: 1 / -1; height: 6px; background: var(--cizgi-acik); border-radius: 3px; overflow: hidden; }
+.ilerleme div { height: 100%; width: 0; background: var(--vurgu); transition: width .1s linear; }
+.ilerleme.bitti div { background: var(--tamam); }
+.denetim { grid-column: 1 / -1; padding: 10px 12px; border-radius: 8px; font-size: 12.5px; display: flex; gap: 10px; align-items: flex-start; }
+.denetim.iyi { background: var(--tamam-acik); color: #1f5f2c; }
+.denetim.kotu { background: var(--red-acik); color: #8f1c1c; }
+.denetim b { font-size: 13px; }
+.denetim ul { margin: 4px 0 0; padding-left: 18px; }
+.canli-izgara { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#gecmisTablo tr.farkli td:nth-child(3) { color: var(--uyari); font-weight: 700; }
+
+@media (max-width: 1100px) {
+  body { overflow: auto; }
+  .duzen { grid-template-columns: 1fr; }
+  .yan { border-right: 0; border-bottom: 1px solid var(--cizgi); }
+  .alt-izgara, .canli-izgara { grid-template-columns: 1fr; }
+  .ana { padding: 0 12px 12px; }
+  .tablo-kaydir { max-height: 60vh; }
+}
+
+# ==================== calistir.sh ====================
+
+#!/usr/bin/env sh
+# Simülasyon: ./calistir.sh baslangic.json talepler.jsonl > sonuclar.jsonl
+# Canlı mod : ./calistir.sh baslangic.json talepler.jsonl --canli > gunluk.jsonl
+DIZIN="$(cd "$(dirname "$0")" && pwd)"
+for PY in python3 python3.14 python3.13 python3.12 python3.11 python; do
+    if "$PY" -c "import sys; sys.exit(sys.version_info < (3, 11))" >/dev/null 2>&1; then
+        exec "$PY" "$DIZIN/calistir.py" "$@"
+    fi
+done
+if command -v py >/dev/null 2>&1; then
+    exec py -3 "$DIZIN/calistir.py" "$@"
+fi
+echo "Python 3.11 veya üzeri bulunamadı." >&2
+exit 1
+
+# ==================== calistir.bat ====================
+
+@echo off
+rem Simulasyon: calistir.bat baslangic.json talepler.jsonl > sonuclar.jsonl
+rem Canli mod : calistir.bat baslangic.json talepler.jsonl --canli > gunluk.jsonl
+setlocal
+set "KOK=%~dp0"
+where py >nul 2>nul
+if %errorlevel%==0 (
+    py -3 "%KOK%calistir.py" %*
+) else (
+    python "%KOK%calistir.py" %*
+)
+exit /b %errorlevel%
+
+# ==================== arayuz.sh ====================
+
+#!/usr/bin/env sh
+# Web arayüzünü başlatır: http://localhost:8765
+DIZIN="$(cd "$(dirname "$0")" && pwd)"
+for PY in python3 python; do
+    if "$PY" -c "import sys; sys.exit(sys.version_info < (3, 11))" >/dev/null 2>&1; then
+        ( sleep 1; (xdg-open http://localhost:8765 || open http://localhost:8765) >/dev/null 2>&1 ) &
+        exec "$PY" "$DIZIN/web/sunucu_web.py" "$@"
+    fi
+done
+echo "Python 3.11 veya üzeri bulunamadı." >&2
+exit 1
+
+# ==================== arayuz.bat ====================
+
+@echo off
+rem Web arayuzunu baslatir ve tarayicida acar: http://localhost:8765
+setlocal
+set "KOK=%~dp0"
+start "" http://localhost:8765
+where py >nul 2>nul
+if %errorlevel%==0 (
+    py -3 "%KOK%web\sunucu_web.py" %*
+) else (
+    python "%KOK%web\sunucu_web.py" %*
+)
