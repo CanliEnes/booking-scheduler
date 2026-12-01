@@ -2,12 +2,11 @@
 
   python calistir.py baslangic.json talepler.jsonl            > sonuclar.jsonl
   python calistir.py baslangic.json talepler.jsonl --canli    > gunluk.jsonl
-  python calistir.py baslangic.json talepler.jsonl --denetle gunluk.jsonl
 """
 import json
 import sys
 
-from sunucu.canli import canli_calistir, gunluk_denetle, gunluk_metinden
+from sunucu.canli import canli_calistir
 from sunucu.model import ayarlar_metinden, dosya_oku, talepler_metinden
 from sunucu.simulasyon import simule_et
 
@@ -24,12 +23,6 @@ def main(argv) -> int:
     ayarlar = ayarlar_metinden(dosya_oku(argv[0]))
     talepler = talepler_metinden(dosya_oku(argv[1]))
     secenekler = argv[2:]
-
-    if "--denetle" in secenekler:
-        yol = secenekler[secenekler.index("--denetle") + 1]
-        rapor = gunluk_denetle(ayarlar, talepler, gunluk_metinden(dosya_oku(yol)))
-        print(jsonla(rapor))
-        return 0 if rapor["tutarli"] else 1
 
     if "--canli" in secenekler:
         def yaz(satir):

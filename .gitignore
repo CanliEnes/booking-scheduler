@@ -6,4 +6,3 @@ venv/
 /sonuclar.jsonl
 /gunluk.jsonl
 .vscode/
-.playwright-mcp/

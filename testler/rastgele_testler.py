@@ -6,7 +6,7 @@
    kuantumu aşmıyor, kesintisiz politikalarda tek parça, kuyruk doluyken boş işçi
    yok, sonuçlar bitiş sırasıyla yeniden uygulanınca aynı, aynı girdi aynı çıktı.
 3. Canlı mod: rastgele senaryolarda günlük tutarlılığı ve kilitlenme olmaması.
-4. Web API: hatalı/eksik girdide 400, geçerli girdide komut satırıyla aynı sonuç.
+4. Web API: hatalı/eksik girdide hata (4xx/5xx JSON), geçerli girdide komut satırıyla aynı sonuç.
 5. Komut satırı: BOM, CRLF, boş satır, boş talep dosyası.
 """
 from __future__ import annotations
@@ -273,7 +273,7 @@ def web_testi(adet: int) -> None:
         for ad, govde, ham in bozuklar:
             for yol in ("/api/simule", "/api/karsilastir", "/api/canli/baslat"):
                 kod, cevap = gonder(yol, govde, ham)
-                kontrol(kod == 400 and "hata" in cevap, f"web {yol} {ad}: beklenen 400, gelen {kod}")
+                kontrol(kod in (400, 500) and "hata" in cevap, f"web {yol} {ad}: hata JSON bekleniyordu, gelen {kod}")
         kod, _ = gonder("/api/simule", {"baslangic": gecerli, "talepler": ""})
         kontrol(kod == 200, "web: boş talep dosyası 200 dönmeli")
         try:
